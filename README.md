@@ -4,9 +4,11 @@
 **polling** — outbound only, no webhooks, no inbound ports — runs each repo's
 checks in Docker, and reports results as native **GitHub commit statuses**.
 
-One process. One container. No web UI, no database, no webhook listener. The
-whole thing is a ~6 MB Go binary with a single dependency, readable end to end
-in one sitting.
+One Go binary, one container, one YAML dependency. Follow results on GitHub,
+inspect the watcher in your terminal, or open an [interactive offline report](#watcher-dashboard).
+There is no listening server or database.
+
+[Deployment and verification plan](PRODUCTION.md) · [Check file](#the-poll-ciyml-file) · [Operations](#operating-poll-ci)
 
 ```
  push ─▶ GitHub ◀── git ls-remote (every POLL_INTERVAL) ── poll-ci
@@ -61,20 +63,20 @@ timer and reports back.
 | Inbound ports / webhooks | **None** (polls)  | n/a (hosted)        | Webhooks (inbound)           |
 | Works behind NAT        | **Yes**            | Yes                 | Needs reachable endpoint     |
 | Infra to run            | **1 container**    | None (it's hosted)  | Server + agents + DB + UI    |
-| Web UI / dashboard      | No                 | Yes                 | Yes                          |
+| Dashboard               | Local HTML snapshot | Yes                 | Yes                          |
 | Config                  | Flat list of checks| YAML workflows      | Pipeline DSL                 |
 | Cost                    | Your compute       | Metered minutes     | Your compute                 |
 
 **Use poll-ci when** you have a handful of repos, want results posted to GitHub,
 and value "one small thing I fully understand" over features. **Reach for the
-bigger tools when** you need a UI, fan-out matrices, artifacts, or a shared
+bigger tools when** you need a hosted UI, fan-out matrices, artifacts, or a shared
 team CI platform.
 
 ### What it does *not* do (on purpose)
 
-No web UI · no webhooks or inbound ports · no database or queue · no
+No hosted dashboard · no webhooks or inbound ports · no database or external queue · no
 server↔agent split · no pipeline DSL (stages, `depends-on`, matrices, plugins,
-conditionals, secret vaults) · no artifact/log hosting · no build caching.
+conditionals, secret vaults) · no artifact/log hosting · no shared build outputs.
 Just a flat list of named checks. Keeping these out is the whole point.
 
 ---
@@ -94,10 +96,11 @@ Every `POLL_INTERVAL` seconds, for each watched branch:
    exit code and output.
 6. **Report** — posts `success`/`failure` per check with a one-line summary,
    then an overall `ci` rollup (`success` only if every check passed). Posts
-   are retried on transient failures, so a network blip can't strand a
-   context on `pending`.
-7. **Remember** — records the SHA so it never runs twice, and survives restarts
-   (entries older than ~6 months are pruned; a branch's last result never is).
+   are retried on transient failures. The watcher saves undelivered final
+   results for retry on later polls.
+7. **Remember** — records only the SHA actually tested. A PR result alone
+   cannot suppress the first branch run of that SHA. Old results expire after
+   roughly six months, except for the last tested SHA of each watched branch.
 
 Sources reach the check container over the Docker API (a streamed tar), so the
 canonical deployment needs **nothing mounted but the Docker socket** — no shared
@@ -111,7 +114,7 @@ On the commit (and on any PR that includes it), you get native status checks:
 ✓ ci          all 3 checks passed
 ✓ ci/build    passed in 12s
 ✓ ci/test     passed in 48s
-✗ ci/lint     exit 1: main.go:42:6: undefined: foo
+✓ ci/lint     passed in 3s
 ```
 
 These are real commit statuses — usable as **required checks** in branch
@@ -121,7 +124,7 @@ protection, shown in the PR merge box, and visible via the API.
 
 ## Quickstart (60 seconds)
 
-You need Docker, a GitHub repo, and a token (see [Token setup](#token-setup)).
+You need Docker, a GitHub repo, and an exported `GITHUB_TOKEN` (see [Token setup](#token-setup)).
 
 ```bash
 # 1. Get the engine image — pull the prebuilt multi-arch image:
@@ -138,7 +141,7 @@ YML
 
 # 3. Run the watcher
 docker run -d --name poll-ci --restart always \
-  -e GITHUB_TOKEN=github_pat_xxx \
+  -e GITHUB_TOKEN \
   -e REPO=you/your-repo \
   -e BRANCH=main \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -146,13 +149,13 @@ docker run -d --name poll-ci --restart always \
   ghcr.io/extremeshok/poll-ci:latest
 ```
 
-Push to that branch and, within `POLL_INTERVAL` (default 60s), the `ci/*`
+Push to that branch and, on the next sweep, the `ci/*`
 statuses appear on the commit — `pending` first, then `success`/`failure` —
 plus the overall `ci` rollup.
 
-Follow along with `docker logs -f poll-ci`. (Later examples write `poll-ci` as
-the image name for brevity — that's the same image: the prebuilt
-`ghcr.io/extremeshok/poll-ci:latest`, or your local `docker build -t poll-ci .`)
+Follow along with `docker logs -f poll-ci`. Later examples use `poll-ci`
+for a local build. The [container image guide](#container-images) explains
+how to verify the exact build for the dashboard and newer options.
 
 > **The two volumes.** The Docker socket lets poll-ci start your check
 > containers (see [Security](#security)). The `poll-ci-state` volume persists
@@ -161,10 +164,10 @@ the image name for brevity — that's the same image: the prebuilt
 > after each restart.
 
 > **Deploying for real?** Skip the manual `docker run` and use the **one-command
-> installer** for a boot-managed systemd service:
+> installer** for a boot-managed systemd service using the checked-out code.
 >
 > ```bash
-> git clone https://github.com/extremeshok/poll-ci && sudo poll-ci/deploy/install.sh
+> git clone https://github.com/extremeshok/poll-ci && sudo poll-ci/deploy/install.sh --build
 > ```
 >
 > It installs the systemd unit, pins the published image, and creates a 0600 env
@@ -200,7 +203,7 @@ Docker; a throwaway VM is ideal — see [Security](#security)):
 
 ```bash
 docker run -d --name poll-ci --restart always \
-  -e GITHUB_TOKEN=github_pat_xxx \
+  -e GITHUB_TOKEN \
   -e REPO=you/your-repo -e BRANCH=main \
   -e POLL_INTERVAL=15 \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -245,7 +248,18 @@ promote:                  # optional: fast-forward a branch on green (see below)
   branch: release
 ```
 
-**Rules and behavior:**
+Validate the file before pushing, without credentials or Docker.
+
+```bash
+poll-ci --validate .poll-ci.yml
+```
+
+Configuration must be a single YAML document up to 1 MiB. Unknown fields
+fail validation, as do symlinked repository check files. Check names must
+be distinct ignoring case. Reserve `promote` for automatic promotion and
+`trivy` when using the built-in scan.
+
+**Rules and behavior**
 
 - Each check becomes a commit status `ci/<name>`. An overall `ci` status rolls
   them up (`success` only if **every** check passed).
@@ -265,11 +279,13 @@ promote:                  # optional: fast-forward a branch on green (see below)
   uses several.
   A check may *optionally* set `cpus:` and `memory:` (docker `--cpus`/`--memory`)
   to cap itself; `cpus:` is then also its **scheduler weight**, and poll-ci admits
-  checks while their summed `cpus` stays within `CHECK_CPU_BUDGET` (default: the
+  checks against a per-commit `CHECK_CPU_BUDGET` (default: the
   host CPU count) — so a heavy check (`cpus: 4`) reserves its slice and light ones
-  pack densely. (Quote the values, e.g. `cpus: "2"`.) Under parallelism each
+  can run together. The scheduler uses the global `CHECK_CPUS` if set,
+  otherwise a weight of one. An oversized check runs alone. Only explicit
+  limits cap CPU usage. Under parallelism each
   check's output is buffered and printed as one labeled block; a single serial
-  check (`CHECK_CONCURRENCY=1`) streams live as before.
+  check (`CHECK_CONCURRENCY=1`) streams live. Parallel blocks retain the last 2 MiB per check.
 - **There is no shared workspace between checks** — this is not a pipeline. A
   check that needs dependencies must install them itself. Combine setup with the
   check rather than splitting them:
@@ -296,8 +312,7 @@ promote:                  # optional: fast-forward a branch on green (see below)
 Add a `scan:` block and poll-ci runs a [trivy](https://trivy.dev) **filesystem
 scan of the checkout** as a built-in gate step, reported as the **`ci/trivy`**
 commit status. A finding fails the gate exactly like a failing check — so paired
-with `promote:`, vulnerable dependencies, leaked secrets, or misconfigured
-Dockerfiles/IaC never advance a deploy branch. This is shift-left scanning of the
+with `promote:`, reported findings block the deploy branch update. This is shift-left scanning of the
 **source** (manifests, secrets, config), complementary to scanning built images
 at deploy time. No GitHub token is needed.
 
@@ -317,18 +332,17 @@ scan:
   ignore-unfixed: true              # only fail on vulnerabilities that have a fix
   path: .                           # sub-path under the repo to scan
   timeout: 1800                     # seconds (optional → DEFAULT_TIMEOUT)
-  cache-volume: poll-ci-trivy-cache # named Docker volume for the trivy DB cache
+  cache-volume: poll-ci-trivy-cache # key for the branch’s Trivy DB cache
 ```
 
-- Runs after the checks, in the trivy image, against the copied-in `/repo` —
-  using trivy's own entrypoint with **argv passing (no shell)**, so the config
-  values can't smuggle shell metacharacters (they're charset-validated too).
-- The vulnerability DB lives in the `cache-volume` named volume, so it isn't
-  re-downloaded every run; trivy still refreshes it from its registry as needed,
-  so coverage stays current even when the trivy `image` is pinned.
-- Like checks, the scan **needs network** (first run downloads the DB) and runs
-  beside the Docker socket — so, as with checks, only point poll-ci at repos you
-  trust.
+- The scan shares the check scheduler. It runs the image entrypoint with
+  separate arguments against the copied checkout under `/repo`. A finding
+  and an operational scanner error both block the gate, with distinct status
+  messages.
+- The engine derives the Docker volume name from its instance, watched
+  branch and `cache-volume` key. Repository YAML cannot choose a literal
+  host volume. PRs and one-off runs use disposable volumes. Allow network
+  access for Trivy's database download and refresh.
 
 ### Caching dependencies (`cache:`)
 
@@ -347,11 +361,11 @@ To avoid re-downloading dependencies every run, poll-ci can keep a **clean
 > spends real time on `npm ci` / `go mod download` / `pip install` over the
 > network.
 
-How it stays clean (and unpoisonable):
+How the cache is isolated
 
 - The golden cache is built by a **prime command** run in an *isolated* container,
   then copied into each check as a **private copy**. **Checks never write the
-  golden back**, so a run — or a PR — can't poison it.
+  golden back**. Trust the branch and its prime command. Keep secrets out of cache paths.
 - It's **auto-detected** from ecosystem marker files: `go.mod` → `/go/pkg/mod` +
   `/root/.cache/go-build`, primed with `go mod download`; npm / yarn / pnpm / pip
   / poetry / cargo are detected similarly. Override per repo:
@@ -362,18 +376,16 @@ How it stays clean (and unpoisonable):
     prime: go mod download                        # run in a clean container to populate them
   ```
 
-- The golden is **re-primed only on watched-branch runs**, and only when the
-  lockfiles change (their content hash differs) or `CACHE_REFRESH_HOURS`
-  (default 24) lapses. **PR and `--once` runs read it but never prime/write it.**
-- It's a **speed optimization only** — a check must still pass from a cold cache.
-  The golden lives under `WORK_DIR/cache/`; delete it to reset (it grows over
-  time). Priming is best-effort: if the prime command fails, the run just
-  proceeds cold.
-
-> **Caveat — caching + parallel checks:** content-addressed caches (the Go
-> build/module cache) tolerate concurrent checks; others (e.g. `node_modules`)
-> may not. Prefer caching the *download* cache (`~/.npm`, `~/.cache/pip`), or keep
-> such checks serial.
+- A watched branch refreshes its cache on changes to detected dependency
+  files, image reference, paths or prime command, and after
+  `CACHE_REFRESH_HOURS` (24 by default). A zero interval disables timed refresh.
+  PRs and `--once` runs only read the cache. Each repository's PRs use its
+  first configured branch for cache lookup.
+- Keep cache paths outside `/repo`, `/proc`, `/sys` and `/dev`. Prefer download
+  caches such as `/root/.npm`. A failed prime or incomplete collection leaves
+  the previous cache available. Checks must also pass with no cache.
+- Monitor disk use under `WORK_DIR/cache/`. Stop the watcher before clearing
+  cached files. The cache is separate from state and check history.
 
 ### Promoting a deploy branch on green (`promote:`)
 
@@ -395,6 +407,9 @@ promote:
 - The update is **fast-forward only** (GitHub rejects a non-fast-forward), so a
   `release` someone moved by hand is never clobbered — poll-ci reports the
   refusal instead. If the target branch doesn't exist yet, it's created.
+- With `SHORT_CIRCUIT=true`, the runner rechecks the source tip before each
+  attempt. A transient promotion failure leaves the tip eligible for a new
+  run. A permanent refusal needs operator attention.
 - The outcome is its own commit status, **`ci/promote`** (`success` / `error`),
   alongside the per-check statuses.
 - This needs the token to have **`Contents: write`** (status reporting alone only
@@ -408,7 +423,8 @@ poll-ci is a single container on one host holding one token. If it dies, the
 token expires, or the gate silently goes red, `release` just stops advancing and
 nobody is paged. [`deploy/heartbeat-monitor.sh`](deploy/heartbeat-monitor.sh)
 (run from [`poll-ci-heartbeat.timer`](deploy/systemd/poll-ci-heartbeat.timer))
-closes that gap. It alerts when **either** the poll-ci container is not running,
+closes that gap. It alerts when the container is stopped or unhealthy,
+when the GitHub comparison fails or returns malformed data,
 **or** the watched branch has led the target branch by more than `MAX_LAG`
 commits **and** the target has not advanced for longer than `GRACE` (so a gate
 that is merely in progress doesn't page you — only a genuine stall does). On
@@ -418,13 +434,15 @@ monitor or the whole host dies.
 
 ```bash
 sudo deploy/install.sh --heartbeat     # installs the script + timer + heartbeat.env
-sudo "$EDITOR" /etc/poll-ci/heartbeat.env   # set HEARTBEAT_ALERT_URL (and repo)
+sudoedit /etc/poll-ci/heartbeat.env   # set HEARTBEAT_REPO, branches and HEARTBEAT_ALERT_URL
 ```
 
-It reuses `GITHUB_TOKEN` from `poll-ci.env`; config (`HEARTBEAT_REPO`,
-`HEARTBEAT_ALERT_URL`, `HEARTBEAT_PING_URL`, thresholds) lives in
-`/etc/poll-ci/heartbeat.env`. Exits 0 always — a monitor must never crash its own
-timer.
+Install `curl` and either `jq` or `python3` on the host. The monitor reads
+literal values from `poll-ci.env`. If using `GITHUB_TOKEN_FILE`, the path
+must also be readable on the host. Configure `HEARTBEAT_WATCH_BRANCH`
+(default `master`) and `HEARTBEAT_TARGET_BRANCH` (default `release`).
+The monitor sends healthy pings during the grace period. Inspect the journal
+for alerts and delivery failures, even if the timer exited successfully.
 
 ---
 
@@ -486,7 +504,8 @@ All configuration is environment variables.
 
 | Variable          | Default                  | Meaning                                                       |
 |-------------------|--------------------------|---------------------------------------------------------------|
-| `GITHUB_TOKEN`    | *(required)*             | Token with Contents:read + Commit statuses:write              |
+| `GITHUB_TOKEN`    | *(one token source required)* | Token with Contents:read + Commit statuses:write |
+| `GITHUB_TOKEN_FILE` | — | Path to a mounted token file. Set exactly one token source. |
 | `REPO`            | —                        | Single repo to watch, `owner/name`                            |
 | `BRANCH`          | `main`                   | Branch for `REPO`                                             |
 | `REPOS_FILE`      | —                        | Path to a `repos.yml` (instead of `REPO`/`BRANCH`)            |
@@ -498,16 +517,16 @@ All configuration is environment variables.
 | `POLL_PRS`        | `false`                  | Also test open **same-repo** PR heads (see [Security](#security)) |
 | `SHORT_CIRCUIT`   | `true`                   | Abort a run when a newer commit lands mid-run and jump to it ([why](#short-circuiting-superseded-runs)) |
 | `MARK_SKIPPED`    | `false`                  | Post a terminal `ci` status on never-tested intermediate commits ([details](#marking-skipped-commits-mark_skipped)) |
-| `CONCURRENCY`     | `1`                      | Refs swept in parallel — useful with a multi-repo `REPOS_FILE` |
+| `CONCURRENCY`     | `1`                      | Repositories swept in parallel. Branches within one repo run sequentially. |
 | `CHECK_CONCURRENCY` | *(host CPU count)*     | A commit's checks run in parallel up to this many; `1` = serial (old behavior) |
 | `CHECK_CPU_BUDGET` | *(host CPU count)*      | Max summed per-check `cpus` admitted at once across a commit ([details](#the-poll-ciyml-file)) |
 | `CACHE`           | `false`                  | **Opt-in** clean dependency-cache copy-in; `CACHE=true` enables it ([when it helps](#caching-dependencies-cache)) |
 | `CACHE_REFRESH_HOURS` | `24`                 | Re-prime the golden cache at least this often (`0` = only when missing/stale) |
 | `CHECK_MEMORY`    | *(unlimited)*            | Global `docker --memory` for check/scan containers, e.g. `2g` (per-check `memory:` overrides) |
-| `CHECK_CPUS`      | *(serial: unlimited)*    | Global `docker --cpus` in **serial** mode; in parallel each check is capped to its `cpus` cost |
+| `CHECK_CPUS`      | *(unlimited)* | Global Docker CPU cap and scheduler weight. A check may override it. |
 | `CHECK_PIDS`      | *(unlimited)*            | `docker --pids-limit` for check/scan containers, e.g. `4096`  |
 | `IMAGE_REFRESH_HOURS` | `0` (never)          | Re-pull present check images this often, so `:latest` tags don't freeze at first pull |
-| `GITHUB_API`      | `https://api.github.com` | API base — set for GitHub Enterprise Server                   |
+| `GITHUB_API`      | `https://api.github.com` | HTTPS API base for GitHub Enterprise Server. HTTP is accepted on loopback only.                   |
 | `GIT_HOST`        | `github.com`             | Git host for clones — set for GHES                            |
 | `DOCKER_BIN`      | `docker`                 | Docker CLI to invoke                                          |
 
@@ -521,8 +540,8 @@ in-flight check container), marks every unfinished status on that commit
 and jumps straight to the newest commit — so you never wait on CI for a commit
 that has already been replaced.
 
-The tip is re-checked every `POLL_INTERVAL` seconds during a run, so only runs
-longer than one interval get cut short. Set `SHORT_CIRCUIT=false` to disable it
+The runner rechecks the tip every `POLL_INTERVAL` seconds during a run and
+again before promotion. Set `SHORT_CIRCUIT=false` to disable it
 and run every commit you start to completion. With `POLL_PRS`, PR runs get the
 same treatment: a force-push to the PR head aborts the now-stale run.
 
@@ -559,7 +578,7 @@ repos:
 
 ```bash
 docker run -d --name poll-ci --restart always \
-  -e GITHUB_TOKEN=github_pat_xxx \
+  -e GITHUB_TOKEN \
   -e REPOS_FILE=/config/repos.yml \
   -v $PWD/repos.yml:/config/repos.yml:ro \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -570,13 +589,16 @@ docker run -d --name poll-ci --restart always \
 ### Run a single commit and exit (`--once`)
 
 For ad-hoc runs, debugging a `.poll-ci.yml`, or re-running a commit. It ignores
-state and exits non-zero if any check failed:
+state and exits non-zero if any check failed. Use a full 40- or 64-character
+hexadecimal commit ID. This mode never promotes, records history or queues
+failed status deliveries. Avoid running it while the watcher still has
+undelivered results for the same commit.
 
 ```bash
 docker run --rm \
-  -e GITHUB_TOKEN=github_pat_xxx -e REPO=you/your-repo \
+  -e GITHUB_TOKEN -e REPO=you/your-repo \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  poll-ci --once <commit-sha>
+  poll-ci --once "$COMMIT_SHA"
 ```
 
 `poll-ci --version` prints the build version.
@@ -587,13 +609,25 @@ docker run --rm \
 
 ### Container images
 
+This README describes the source checkout. Git releases and container
+tags are published separately. The `v1.5.0` Git release did not include
+a matching GHCR image. For this checkout's dashboard and validation
+flags, use a verified revision image or build locally. Confirm
+`poll-ci --version` and `poll-ci --help` before upgrading.
+
 Prebuilt, multi-arch (`linux/amd64` + `linux/arm64`) images are published to the
 GitHub Container Registry:
 
+```bash
+# From the checked-out revision, verify the candidate before using it.
+image="ghcr.io/extremeshok/poll-ci:git-$(git rev-parse HEAD)"
+docker buildx imagetools inspect "$image"
+docker run --rm "$image" --version
 ```
-ghcr.io/extremeshok/poll-ci:latest    # newest release
-ghcr.io/extremeshok/poll-ci:v1.5.0    # pin to a specific version (recommended for prod)
-```
+
+`ghcr.io/extremeshok/poll-ci:latest` tracks the public update channel.
+Use a verified digest for a fixed production installation. A revision tag
+is available only when that commit has been built and pushed.
 
 Prefer building your own? `docker build -t poll-ci .` from a checkout — the
 [`Dockerfile`](Dockerfile) is a small multi-stage build (binary + git + Docker CLI).
@@ -622,12 +656,9 @@ the bundled unit + installer in [`deploy/`](deploy):
 
 ```bash
 # from a checkout on the host:
-sudo deploy/install.sh             # install + enable, incl. the daily self-update timer
-                                   # (--build builds the image first; --start starts now;
-                                   # --noautoupdate skips self-update; --heartbeat adds
-                                   # the dead-man's-switch)
+sudo deploy/install.sh --build     # build this checkout and disable registry updates
 sudoedit /etc/poll-ci/poll-ci.env  # set GITHUB_TOKEN  (this file is 0600)
-sudoedit /etc/poll-ci/repos.yml    # the repo(s) to watch
+sudoedit /etc/poll-ci/repos.yml    # uncomment the example and choose trusted repos
 sudo systemctl start poll-ci
 journalctl -u poll-ci -f
 ```
@@ -640,26 +671,23 @@ in-flight check unwinds, and it simply re-runs that commit on the next start.
 Manage it the usual way:
 
 ```bash
-sudo systemctl start|stop|restart|status poll-ci
+sudo systemctl status poll-ci
 ```
 
 ### As a plain binary (systemd)
 
 poll-ci is a single binary; it shells out to `git` and `docker`, both of which
 must be on `PATH` (and the user must be able to run `docker`). Install it
-directly if you'd rather not containerize the engine — grab a prebuilt binary
-from the [releases page](https://github.com/extremeshok/poll-ci/releases), or
-`go install`:
+on a Linux host with Go 1.26 or later. From a verified source checkout, run
+the following commands.
 
 ```bash
-# Prebuilt (Linux x86-64; see releases for other OS/arch + newer versions).
-# The tarball also contains README.md + LICENSE.
-curl -fsSL https://github.com/extremeshok/poll-ci/releases/download/v1.5.0/poll-ci_v1.5.0_linux_amd64.tar.gz | tar -xz
-sudo install poll-ci /usr/local/bin/
-
-# …or from source:
-go install github.com/extremeshok/poll-ci@latest   # to $(go env GOPATH)/bin
+go build -trimpath -o poll-ci .
+sudo install -m 0755 poll-ci /usr/local/bin/
 ```
+
+Create a mode 0600 environment file containing the token. A minimal systemd
+unit for one repository follows.
 
 ```ini
 # /etc/systemd/system/poll-ci.service
@@ -669,7 +697,7 @@ After=docker.service
 Wants=docker.service
 
 [Service]
-Environment=GITHUB_TOKEN=github_pat_xxx
+EnvironmentFile=/etc/poll-ci/poll-ci.env
 Environment=REPO=you/your-repo
 Environment=BRANCH=main
 Environment=WORK_DIR=/var/lib/poll-ci
@@ -698,25 +726,22 @@ State on the volume is preserved, so already-tested commits aren't re-run.
 
 **Automatic updates (optional).** Two paths, depending on how you deployed:
 
-- **systemd (the `install.sh` way).** The installer enables a self-update timer
-  **by default** — pass `--noautoupdate` to skip it (or `sudo systemctl disable --now
-  poll-ci-update.timer` later):
+- **systemd.** New installs enable daily updates with up to an hour of
+  jitter. Reinstalling preserves the existing timer policy, image and
+  container name. `--build` and `--noautoupdate` disable the timer. Use
+  `--autoupdate` to enable it explicitly, including with `--build`.
 
-  ```bash
-  sudo deploy/install.sh                  # self-update timer included
-  ```
-
-  A daily timer (with up to an hour of jitter) pulls `:latest` and — **only if the
-  image digest changed** — restarts `poll-ci.service`, whose `ExecStartPre` re-pulls
-  and recreates the container. No churn on days without a release. To apply a new
-  image immediately instead of waiting for the timer:
+  Only an active service with a matching container is eligible. Digest pins
+  are skipped. The updater pulls the configured tag and restarts
+  `poll-ci.service` only when the image ID changes. It waits up to 60 seconds
+  for Docker health or stable running state on older images. On failure it
+  restores the previous image tag and attempts rollback. Ordinary service
+  starts use the local image when available.
 
   ```bash
   sudo systemctl start poll-ci-update.service
+  journalctl -u poll-ci-update.service -n 50
   ```
-
-  This is the right fit for the systemd deployment — watchtower would fight
-  systemd over the container lifecycle, so the timer drives the unit instead.
 
 - **docker compose.** The bundled compose file ships a profile that does the same
   via [watchtower]:
@@ -739,7 +764,7 @@ at startup (`interrupted by restart`) instead of lingering `pending`.
 
 ## Token setup
 
-poll-ci needs to **read commits** and **write statuses** — nothing else.
+Start with read access to contents and read/write access to commit statuses.
 
 ### Fine-grained PAT (recommended)
 
@@ -751,7 +776,9 @@ token*:
    - **Contents: Read-only**  (read the branch HEAD and clone) — bump to
      **Read and write** only if you use `promote:` (to fast-forward the deploy branch)
    - **Commit statuses: Read and write**  (post results)
-3. Generate, copy, and pass it as `GITHUB_TOKEN`.
+   - **Pull requests: Read-only** when using `POLL_PRS=true`
+3. Use `GITHUB_TOKEN` or mount a read-only secret and set `GITHUB_TOKEN_FILE`
+   to its path inside the engine. Keep the token out of shell history.
 
 ### Classic PAT
 
@@ -759,11 +786,11 @@ A classic token with the **`repo`** scope also works (it's broader than
 needed). Fine for private repos; use the fine-grained token to stay
 least-privilege.
 
-The token is sent as an HTTP auth header for git, passed via environment
-variables (`GIT_CONFIG_*`, needs git ≥ 2.31 when running the plain binary) so
-it is **invisible in process listings** and **never written into
-`.git/config`** — it can't leak into your check containers — and both the raw
-token and its base64 header form are scrubbed from logs.
+Git receives the authorization header through `GIT_CONFIG_*` environment
+variables (Git 2.31 or later). The header stays out of command arguments and
+the checkout's `.git/config`. Restrict access to the engine environment,
+Docker API and logs. The runner scrubs the token and its Basic authentication
+form from error summaries.
 
 ---
 
@@ -783,6 +810,36 @@ Make poll-ci's results gate merges:
 
 ## Operating poll-ci
 
+### Watcher dashboard
+
+These commands use the running container's local snapshot. They require no
+GitHub requests, installed web server or inbound port. For a plain binary
+run the same flags with the watcher's `WORK_DIR` or `STATE_FILE`.
+
+```bash
+docker exec poll-ci poll-ci --status
+docker exec poll-ci poll-ci --status-json
+docker exec poll-ci poll-ci --health
+(umask 077 && docker exec poll-ci poll-ci --dashboard > poll-ci-report.html)
+```
+
+Open `poll-ci-report.html` in a browser. Search by repo, SHA or check name,
+filter outcomes, and select a run to see its check timeline. Each export is
+a snapshot. Export again after the next sweep for fresh data. The last 40
+runs and any additional active runs are kept locally. The dashboard includes
+promotion outcomes and separates interruptions from failures. GitHub's
+`ci` rollup covers checks only. An outstanding delivery count means local
+results may differ from GitHub.
+
+The JSON and HTML contain repository, branch and check names, commit IDs,
+timestamps in Unix milliseconds and outcomes. No check output, token or
+commands are included. Keep exports private. Docker's `--health` probe
+requires the exclusive watcher lock and a fresh activity file. It tests
+local liveness. Inspect branch errors, status delivery and the promotion
+heartbeat separately.
+
+### Logs and state
+
 **Watch logs** (engine logs go to stderr; live check output to stdout — both via
 `docker logs`):
 
@@ -790,38 +847,32 @@ Make poll-ci's results gate merges:
 docker logs -f poll-ci
 ```
 
-**Inspect what's been tested:**
-
-```bash
-docker exec poll-ci cat /var/lib/poll-ci/state.json
-```
+**Inspect state carefully.** `STATE_FILE` contains tested commits,
+interrupted runs and any queued terminal status descriptions. Treat it as
+sensitive. The adjacent `.lock` file identifies this deployment and
+prevents a second writer. The `.status` file holds the dashboard snapshot.
 
 **Re-run a commit** (e.g. after fixing a flaky check) — `--once` ignores state:
 
 ```bash
-docker run --rm -e GITHUB_TOKEN=… -e REPO=you/your-repo \
+docker run --rm -e GITHUB_TOKEN -e REPO=you/your-repo \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  poll-ci --once <sha>
+  poll-ci --once "$COMMIT_SHA"
 ```
 
-**Reset all state** (re-test the current HEAD of every watched branch):
-
-```bash
-docker rm -f poll-ci
-docker run --rm -v poll-ci-state:/s alpine rm -f /s/state.json
-# then start poll-ci again
-```
+For a targeted recovery or upgrade, follow the [operations plan](PRODUCTION.md).
+Deleting the entire state file also loses any pending reports and forces
+all current tips through CI again.
 
 **Watch open pull requests too** — set `POLL_PRS=true`. poll-ci will also test
 the head commit of each open PR **whose branch lives in the same repo**. PRs
 from forks are skipped on purpose (see [Security](#security)).
 
-**Startup housekeeping.** On every start poll-ci removes check containers and
-checkout dirs orphaned by a previous crash (scoped by an instance label, so
-co-located poll-ci instances on a shared daemon never touch each other), and
-resolves any statuses a killed run left `pending` on GitHub. Containers from
-pre-v1.4 versions carry only the generic label — prune those once by hand:
-`docker ps -aq -f label=poll-ci | xargs docker rm -f`.
+**Startup housekeeping.** The watcher reclaims only check containers and
+checkout directories associated with its persistent instance ID. Older
+versions used different labels and directory names. Inspect any leftovers
+individually before cleanup. Each sweep retries undelivered results and
+reconciles interrupted statuses before polling branches.
 
 ---
 
@@ -829,11 +880,10 @@ pre-v1.4 versions carry only the generic label — prune those once by hand:
 
 poll-ci is small, but it runs commands from your repos in Docker. Read this.
 
-- **The Docker socket is root on the host.** `-v /var/run/docker.sock:…` lets
-  poll-ci — and therefore every check command — control the host's Docker
-  daemon, which is effectively root on that machine. **Run poll-ci on a
-  dedicated CI host or VM**, not on a box with anything precious on it. This is
-  the standard trade-off for socket-based "sibling container" CI.
+- **The engine controls the host Docker daemon.** Give it a dedicated
+  worker or VM. It streams the checkout to sibling containers. The normal
+  check containers receive neither the socket nor the runner token.
+  Limit Docker access to trusted operators.
 - **Checks run arbitrary code from the repo.** Anyone who can push to a watched
   branch can run commands on your CI host. Only watch repos and branches you
   trust, and protect those branches.
@@ -844,13 +894,11 @@ poll-ci is small, but it runs commands from your repos in Docker. Read this.
   to people you trust.
 - **Use a least-privilege token** — a fine-grained PAT scoped to just the
   watched repos, with only Contents:read + Commit statuses:write.
-- **No secret store, by design.** poll-ci has no vault. Don't put secrets in
-  `.poll-ci.yml`. If a check needs credentials, bake them into a private
-  `image:` you control.
-
-Socket-free alternative: if you won't expose the socket, bake your toolchain
-into the engine image and run checks in-process — but the documented, simple
-path is the mounted socket above.
+- **Keep secrets out of images, check files and command output.** A failure
+  summary can be posted to GitHub or saved in the delivery queue. Use trusted
+  images and pin digests where repeatability is required.
+- The engine always needs Docker for checks, even when installed directly
+  as a Go binary.
 
 ---
 
@@ -891,9 +939,11 @@ more, but it never tests every intermediate commit of a fast push. Set
 status instead of leaving them blank.
 
 **A commit is stuck on a yellow "pending" status.**
-Shouldn't happen anymore: status posts are retried, and statuses stranded by a
-crash/restart are resolved at the next startup. If you still see one (e.g.
-posted by an old version), re-run the commit with `--once`.
+Inspect `--status` and the logs for reporting errors. Check GitHub token
+permissions and rate limits. The watcher retries up to 20 queued terminal
+results per sweep, subject to cooldown and a recovery time budget. Permanent
+API errors are retried after at least an hour. A failed reconciliation lookup
+leaves the run eligible for the next sweep.
 
 **It re-ran a commit after I recreated the container.**
 You didn't mount the state volume (`-v poll-ci-state:/var/lib/poll-ci`). Without
@@ -908,8 +958,8 @@ Set `GITHUB_API=https://ghe.example.com/api/v3` and `GIT_HOST=ghe.example.com`.
 
 Stated plainly, so there are no surprises:
 
-- **Polling latency.** A push is noticed within `POLL_INTERVAL` seconds, not
-  instantly.
+- **Polling latency.** Each sweep waits for the previous sweep to finish plus
+  `POLL_INTERVAL`. Long runs can delay a busy watcher.
 - **Tests HEAD only.** Each poll tests the branch tip; intermediate commits of a
   multi-commit push aren't individually tested (`MARK_SKIPPED` at least makes
   that visible on each skipped commit).
@@ -937,7 +987,7 @@ full CI (Woodpecker, Drone, Actions).
 **Why polling instead of webhooks?**
 So poll-ci needs **no inbound ports and no public endpoint** — only outbound
 HTTPS to GitHub. That's what makes it work behind NAT, on a laptop, or inside a
-locked-down network. The cost is up to `POLL_INTERVAL` of latency.
+locked-down network. The trade-off is polling latency.
 
 **Why not Woodpecker / Drone / Jenkins?**
 They're great and much bigger: server + agents + web UI + database + inbound
@@ -960,11 +1010,10 @@ default — `CONCURRENCY=N` sweeps several at once.)
 **Does it work with private repos?**
 Yes — give the token access to them.
 
-**How do I install without Docker?**
-`go install github.com/extremeshok/poll-ci@latest` (installs to
-`$(go env GOPATH)/bin`), then run the binary on a host that has `git` and
-`docker`. Same environment variables. See [Deploying](#deploying) for a systemd
-unit.
+**How do I run the engine outside Docker?**
+Build the checkout with `go build -o poll-ci .` and run the binary on a host
+with `git` and `docker` using the same environment variables.
+See [Deploying](#deploying) for a systemd unit.
 
 ---
 
@@ -973,13 +1022,16 @@ unit.
 ```bash
 git clone https://github.com/extremeshok/poll-ci && cd poll-ci
 go build -o poll-ci .          # local binary (needs git + docker on PATH to run)
-go test ./...                  # unit tests
-docker build -t poll-ci .      # engine image (~57 MB: Alpine + git + Docker CLI)
+go test -race ./...
+go vet ./...
+bash deploy/test.sh
+docker build -t poll-ci .
 ```
 
-The source is intentionally small — `main.go`, `config.go`, `github.go`,
-`runner.go`, `state.go`, `util.go`. Start at
-[`runner.go`](runner.go) to see the whole lifecycle.
+See [the verification plan](PRODUCTION.md) for Docker integration tests and
+upgrade checks. Start at [runner.go](runner.go) for execution,
+[state.go](state.go) for recovery and [monitor.go](monitor.go) for activity
+snapshots.
 
 ## License
 
