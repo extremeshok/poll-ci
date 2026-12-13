@@ -1,7 +1,11 @@
-# Build only the engine. Keep local config, reports, credentials and state out.
+# Allow only public build inputs. No local config, reports or state.
 **
 !go.mod
 !go.sum
 !*.go
 *_test.go
 !dashboard.html
+!LICENSE
+!deploy/entrypoint.sh
+!deploy/gitleaks/go.mod
+!deploy/gitleaks/go.sum

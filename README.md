@@ -32,6 +32,7 @@ There is no listening server or database.
 - [Quickstart (60 seconds)](#quickstart-60-seconds)
 - [Tutorial: your first green check](#tutorial-your-first-green-check)
 - [The `.poll-ci.yml` file](#the-poll-ciyml-file)
+- [Run build commands with Docker](#watcher-and-build-commands-in-one-image)
 - [Example configs](#example-configs)
 - [Configuration](#configuration)
 - [Deploying](#deploying)
@@ -307,6 +308,72 @@ be distinct ignoring case. Reserve `promote` for automatic promotion and
   poll-ci; it's handed verbatim to `sh -ec` in the container, so normal shell
   (`&&`, `|`, `$(...)`, env vars) works.
 
+### Watcher and build commands in one image
+
+Starting with `v1.7.0`, the standard image works as a watcher, a check image
+and a standalone build environment. Docker selects Linux AMD64 or ARM64.
+Running with no arguments starts the watcher. Flags such as `--version` go
+to poll-ci. A command runs directly, without a GitHub token or Docker socket.
+
+```bash
+image=ghcr.io/extremeshok/poll-ci:v1.7.0
+docker pull "$image"
+docker run --rm "$image" --version
+docker run --rm --user runner "$image" go version
+docker run --rm --user runner -v "$PWD:/repo:ro" -w /repo "$image" sh -ec 'node -v && git --version'
+```
+
+The Alpine 3.25 image includes Go 1.27.5 with race support, Node.js 26.15.0
+and its native headers, Python 3, GCC/G++, Make, pkg-config, Cairo, Pango,
+Pixman, JPEG and GIF development libraries. It also provides Git, Docker
+CLI, Bash, curl, jq, OpenSSL, patch, flock, ShellCheck, Hadolint and Gitleaks.
+Projects supply their own pinned package managers such as npm. Allow room
+for the larger toolchain when upgrading a watcher.
+
+To use these tools for checks, select this same image in `.poll-ci.yml` or set
+`DEFAULT_IMAGE` on the watcher for repositories that omit `image:`. The existing
+default stays `alpine:latest`. Each check still gets a separate container.
+
+```yaml
+image: ghcr.io/extremeshok/poll-ci:v1.7.0
+checks:
+  - name: test
+    env:
+      GOMAXPROCS: "2"
+    run: go test -race ./...
+```
+
+#### Optional tools
+
+For public binaries, set `POLL_CI_TOOLS` with Docker `-e` or under a check's
+`env:`. The [DNSControl example](examples/optional-tool/.poll-ci.yml) pins both
+builds of a release. The base image contains no DNSControl binary.
+
+Each line has four space-separated fields in this order.
+
+```text
+NAME HTTPS_URL SHA256_FOR_AMD64 SHA256_FOR_ARM64
+```
+
+Use `{arch}` in the URL for `amd64` or `arm64`. Supply the two lowercase
+SHA-256 digests from a trusted source. Each download must be a standalone
+executable or a `.tar.gz` or `.tgz` containing the executable named `NAME` at
+the archive root. The entrypoint checks the digest before extracting anything.
+It adds the command to a temporary directory on `PATH` for this container.
+A failed download, mismatched digest or existing command name stops the job.
+
+On the watcher, `POLL_CI_TOOLS` sets a default for check containers. A check
+can override it or set an empty string to opt out. The watcher never installs
+the tools itself. Other images need their own support for this variable.
+Cache priming and Trivy scans receive no check environment.
+
+Use only public, literal values in `env:`. Docker receives each entry as
+`NAME=value`, including empty strings. The runner does not expand variables or
+copy the watcher's credentials. Keep tokens, signed URLs, state mounts and
+the Docker socket out of build commands. Use `--user runner` for standalone
+commands that need no root privileges and `--no-healthcheck` for long-running
+standalone commands. The bundled health check monitors the watcher.
+
 ### Scanning the source with trivy (`scan:`)
 
 Add a `scan:` block and poll-ci runs a [trivy](https://trivy.dev) **filesystem
@@ -510,6 +577,7 @@ All configuration is environment variables.
 | `BRANCH`          | `main`                   | Branch for `REPO`                                             |
 | `REPOS_FILE`      | —                        | Path to a `repos.yml` (instead of `REPO`/`BRANCH`)            |
 | `POLL_INTERVAL`   | `60`                     | Seconds between polls                                         |
+| `POLL_CI_TOOLS` | empty | [Public tool URLs and checksums](#optional-tools) for check containers |
 | `DEFAULT_IMAGE`   | `alpine:latest`          | Image used when a `.poll-ci.yml` omits `image:`               |
 | `DEFAULT_TIMEOUT` | `1800`                   | Per-check timeout (seconds) when `timeout:` is omitted        |
 | `WORK_DIR`        | `/var/lib/poll-ci`       | Scratch clones + state file (mount a volume here to persist)  |
@@ -630,7 +698,7 @@ Use a verified digest for a fixed production installation. A revision tag
 is available only when that commit has been built and pushed.
 
 Prefer building your own? `docker build -t poll-ci .` from a checkout — the
-[`Dockerfile`](Dockerfile) is a small multi-stage build (binary + git + Docker CLI).
+[`Dockerfile`](Dockerfile) builds the watcher and [bundled commands](#watcher-and-build-commands-in-one-image) together.
 
 ### docker run
 

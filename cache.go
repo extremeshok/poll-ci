@@ -236,7 +236,7 @@ func (r *Runner) primeCache(ctx context.Context, image, dir, root string, plan c
 	cctx, cancel := context.WithTimeout(ctx, r.cfg.DefaultTimeout)
 	defer cancel()
 
-	cid, err := r.dockerCreate(cctx, image, plan.prime, r.cfg.CheckCPUs, r.cfg.CheckMemory)
+	cid, err := r.dockerCreate(cctx, image, plan.prime, r.cfg.CheckCPUs, r.cfg.CheckMemory, nil)
 	if err != nil {
 		return fmt.Errorf("create: %v", err)
 	}

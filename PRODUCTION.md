@@ -59,6 +59,29 @@ govulncheck ./...
 trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$image"
 ```
 
+## Verify the shared watcher and check image
+
+Run the image harness for both platforms on a worker with native support or
+emulation. Use `TEST_DOWNLOADS=1` to check the optional public tool example
+and rejection of a bad digest. The watcher test has no network or host socket.
+The check integration test uses a local HTTP fixture for commit statuses.
+
+```bash
+revision="$(git rev-parse HEAD)"
+for arch in amd64 arm64; do
+  image="poll-ci:git-$revision-$arch"
+  docker buildx build --platform "linux/$arch" --load --provenance=false \
+    --build-arg VERSION="$revision" -t "$image" .
+  TEST_DOWNLOADS=1 bash deploy/test-image.sh "$image" "linux/$arch"
+  trivy image --platform "linux/$arch" --scanners vuln,secret --exit-code 1 "$image"
+done
+```
+
+Refresh the digest-pinned Go and Node images and the matching Node license
+together. Maintain Gitleaks separately in `deploy/gitleaks`. Verify the pinned
+module graph and update the version stamp in the Dockerfile when it changes.
+Check both upstream Hadolint release digests before updating the download URLs.
+
 ## Verify registry delivery
 
 For a release candidate, build both platforms from the reviewed, clean

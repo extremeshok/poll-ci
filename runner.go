@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -775,7 +777,12 @@ func (r *Runner) runCheck(ctx context.Context, image, dir string, ck Check, moun
 	defer cancel()
 	start := time.Now()
 
-	cid, err := r.dockerCreate(cctx, image, ck.Run, r.effectiveCPUs(ck), r.effectiveMemory(ck))
+	env := ck.Env
+	if _, set := env["POLL_CI_TOOLS"]; !set && r.cfg.CheckTools != "" {
+		env = map[string]string{"POLL_CI_TOOLS": r.cfg.CheckTools}
+		maps.Copy(env, ck.Env)
+	}
+	cid, err := r.dockerCreate(cctx, image, ck.Run, r.effectiveCPUs(ck), r.effectiveMemory(ck), env)
 	if err != nil {
 		return false, r.setupError(cctx, timeout, "container create", err)
 	}
@@ -975,9 +982,14 @@ func needsPull(present bool, last time.Time, refresh time.Duration) bool {
 
 // dockerCreate creates (but does not start) a container that runs the check,
 // with the given per-container cpus/memory caps.
-func (r *Runner) dockerCreate(ctx context.Context, image, run, cpus, memory string) (string, error) {
+func (r *Runner) dockerCreate(ctx context.Context, image, run, cpus, memory string, env map[string]string) (string, error) {
 	args := r.labelArgs()
 	args = append(args, r.limitArgs(cpus, memory)...)
+	// Always pass NAME=value, even for an empty string. A bare NAME would
+	// copy a variable (possibly GITHUB_TOKEN) from the watcher into a check.
+	for _, key := range slices.Sorted(maps.Keys(env)) {
+		args = append(args, "--env", key+"="+env[key])
+	}
 	args = append(args, "-w", "/repo", "--", image, "sh", "-ec", run)
 	return r.createContainer(ctx, args)
 }

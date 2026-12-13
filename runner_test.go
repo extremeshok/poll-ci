@@ -259,3 +259,84 @@ func TestRunnerFutureSchemaRefused(t *testing.T) {
 		t.Fatal("future state must not be overwritten")
 	}
 }
+
+func TestCheckEnvironmentIsExplicit(t *testing.T) {
+	r, _ := testRunner(t, nil)
+	r.cfg.CheckTools = "watcher-public-pins"
+	t.Setenv("GITHUB_TOKEN", "never-in-check")
+	args := filepath.Join(r.cfg.WorkDir, "args")
+	t.Setenv("CHECK_ARGS", args)
+	r.cfg.DockerBin = runnerFile(t, filepath.Join(r.cfg.WorkDir, "docker"), `#!/bin/sh
+case "$1" in
+create) printf '%s\n' "$@" > "$CHECK_ARGS"; echo cid;;
+cp) cat >/dev/null;;
+inspect) echo 'exited 0';;
+start|rm) ;;
+*) exit 1;;
+esac
+`)
+	for _, tc := range []struct{ env, want string }{
+		{"{}", "watcher-public-pins"},
+		{"{POLL_CI_TOOLS: ''}", ""},
+		{"{POLL_CI_TOOLS: 'custom pins', GITHUB_TOKEN: '', X: '--privileged $(ignored)'}", "custom pins"},
+	} {
+		rc, err := parseRepoConfig([]byte("checks: [{name: test, run: 'true', env: " + tc.env + "}]"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, desc := r.runCheck(t.Context(), "test-image", t.TempDir(), rc.Checks[0], nil, false)
+		if !ok {
+			t.Fatal(desc)
+		}
+		data, err := os.ReadFile(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(data)
+		if strings.Contains(got, "never-in-check") || strings.Count(got, "POLL_CI_TOOLS=") != 1 ||
+			!strings.Contains(got, "--env\nPOLL_CI_TOOLS="+tc.want+"\n") {
+			t.Fatalf("unexpected check environment %q", got)
+		}
+		if tc.want == "custom pins" && (!strings.Contains(got, "--env\nGITHUB_TOKEN=\n") ||
+			!strings.Contains(got, "--env\nX=--privileged $(ignored)\n")) {
+			t.Fatalf("values were not preserved as single arguments: %q", got)
+		}
+	}
+	for _, env := range []string{"{--bad: x}", "{'X=Y': z}", "{X: \"x\\0value\"}", "[GITHUB_TOKEN]"} {
+		if _, err := parseRepoConfig([]byte("checks: [{name: t, run: ok, env: " + env + "}]")); err == nil {
+			t.Errorf("accepted invalid env %s", env)
+		}
+	}
+}
+
+// Run against a local image with no GitHub credentials or live repositories.
+func TestDockerPollCIImage(t *testing.T) {
+	image := os.Getenv("POLL_CI_TEST_IMAGE")
+	if image == "" {
+		t.Skip("set POLL_CI_TEST_IMAGE to a local copy of the poll-ci image")
+	}
+	r, ref := testRunner(t, func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(201) })
+	r.instance = newID()
+	r.cfg.DefaultImage = image
+	r.cfg.CheckTools = "invalid unless overridden"
+	r.cfg.DefaultTimeout = time.Minute
+	t.Setenv("GITHUB_TOKEN", "not-for-checks")
+	dir := t.TempDir()
+	runnerFile(t, filepath.Join(dir, ".poll-ci.yml"), `checks:
+  - name: self
+    env: {POLL_CI_TOOLS: '', GREETING: 'hello world'}
+    run: |
+      test -z "${GITHUB_TOKEN:-}"
+      test ! -S /var/run/docker.sock
+      test "$GREETING" = "hello world"
+      test "$PWD" = /repo
+      test -w .
+      poll-ci --validate .poll-ci.yml
+      node --version
+      go version
+      ! command -v dnscontrol
+`)
+	if ok, done := r.runCommit(t.Context(), ref, "abc", dir, true, ""); !ok || !done {
+		t.Fatal("check in the poll-ci image failed")
+	}
+}

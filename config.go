@@ -48,6 +48,7 @@ type RunnerConfig struct {
 	PollInterval   time.Duration // POLL_INTERVAL seconds (default 60)
 	WorkDir        string        // WORK_DIR (scratch clones + state)
 	StateFile      string        // STATE_FILE (default WORK_DIR/state.json)
+	CheckTools     string        // POLL_CI_TOOLS public tool pins for check containers only
 	DefaultImage   string        // DEFAULT_IMAGE for repos that omit image:
 	DefaultTimeout time.Duration // DEFAULT_TIMEOUT seconds per check (default 1800)
 	DockerBin      string        // DOCKER_BIN (default "docker")
@@ -137,11 +138,12 @@ const (
 
 // Check is one named command to run.
 type Check struct {
-	Name    string `yaml:"name"`
-	Run     string `yaml:"run"`
-	Timeout int    `yaml:"timeout"` // seconds; 0 → DefaultTimeout
-	CPUs    string `yaml:"cpus"`    // optional docker --cpus, also the check's scheduler cost (empty → 1.0 when parallel)
-	Memory  string `yaml:"memory"`  // optional docker --memory cap (empty → CHECK_MEMORY)
+	Env     map[string]string `yaml:"env"` // explicit public values, never copied from the host
+	Name    string            `yaml:"name"`
+	Run     string            `yaml:"run"`
+	Timeout int               `yaml:"timeout"` // seconds; 0 → DefaultTimeout
+	CPUs    string            `yaml:"cpus"`    // optional docker --cpus, also the check's scheduler cost (empty → 1.0 when parallel)
+	Memory  string            `yaml:"memory"`  // optional docker --memory cap (empty → CHECK_MEMORY)
 }
 
 // cpuCost is the check's scheduler cost and docker --cpus value: its cpus: hint,
@@ -198,6 +200,7 @@ func LoadRunnerConfig() (*RunnerConfig, error) {
 		GitHost:        envOr("GIT_HOST", "github.com"),
 		WorkDir:        defaultWorkDir(),
 		StateFile:      os.Getenv("STATE_FILE"),
+		CheckTools:     os.Getenv("POLL_CI_TOOLS"),
 		DefaultImage:   envOr("DEFAULT_IMAGE", "alpine:latest"),
 		DockerBin:      envOr("DOCKER_BIN", "docker"),
 		PollPRs:        truthy(os.Getenv("POLL_PRS")),
@@ -422,6 +425,8 @@ func loadRepoConfig(filename string) (*RepoConfig, error) {
 	return parseRepoConfig(data)
 }
 
+var checkEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // parseRepoConfig parses a .poll-ci.yml byte slice and validates it.
 func parseRepoConfig(data []byte) (*RepoConfig, error) {
 	var rc RepoConfig
@@ -443,6 +448,11 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 		}
 		if strings.TrimSpace(ck.Run) == "" || strings.IndexByte(ck.Run, 0) >= 0 {
 			return nil, fmt.Errorf("check %q has no valid run command", ck.Name)
+		}
+		for name, value := range ck.Env {
+			if !checkEnvName.MatchString(name) || strings.IndexByte(value, 0) >= 0 {
+				return nil, fmt.Errorf("check %q has an invalid environment variable", ck.Name)
+			}
 		}
 		if ck.Timeout < 0 || int64(ck.Timeout) > maxSeconds {
 			return nil, fmt.Errorf("check %q has invalid timeout in seconds", ck.Name)

@@ -1,0 +1,11 @@
+# Use a public, versioned archive and independently verify both release hashes.
+image: ghcr.io/extremeshok/poll-ci:v1.7.0
+checks:
+  - name: dnscontrol
+    env:
+      POLL_CI_TOOLS: >-
+        dnscontrol
+        https://github.com/DNSControl/dnscontrol/releases/download/v5.12.0/dnscontrol_5.12.0_linux_{arch}.tar.gz
+        157d7fa5e640cd70e6f75385e6af55cecdddacbc73b7b4afb38f8334b7a138fa
+        0b4e60406ebbabd6d11ee14ed08624451a326c0e8ae9b9c1fcfd1b465fca827a
+    run: dnscontrol version
