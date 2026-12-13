@@ -12,7 +12,7 @@ RUN go mod download
 COPY . .
 ARG VERSION=docker
 ARG TARGETOS TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
+RUN --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/poll-ci .
 
@@ -20,12 +20,12 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
 # apk upgrade picks up post-release security fixes for the base packages — a
 # stale base is exactly how image scans (trivy etc.) start blocking deploys.
 FROM alpine:3.25
-ARG VERSION=docker
-LABEL org.opencontainers.image.source="https://github.com/extremeshok/poll-ci" \
-      org.opencontainers.image.version="${VERSION}"
 RUN apk -U upgrade --no-cache && \
     apk add --no-cache ca-certificates git docker-cli tini
 COPY --from=build /out/poll-ci /usr/local/bin/poll-ci
+ARG VERSION=docker
+LABEL org.opencontainers.image.source="https://github.com/extremeshok/poll-ci" \
+      org.opencontainers.image.version="${VERSION}"
 
 # State (the tested-SHA set) lives here; mount a volume to persist it.
 ENV WORK_DIR=/var/lib/poll-ci
