@@ -1,27 +1,34 @@
 # poll-ci
 
-**A dead-simple, single-container CI for GitHub.** It watches your repos by
-**polling** — outbound only, no webhooks, no inbound ports — runs each repo's
-checks in Docker, and reports results as native **GitHub commit statuses**.
+<a href="https://extremeshok.github.io/poll-ci/"><img align="right" width="192" src="docs/assets/watcher.webp" alt="A tabby sleeps on a computer with a green check mark"></a>
 
-One Go binary, one container, one YAML dependency. Follow results on GitHub,
-inspect the watcher in your terminal, or open an [interactive offline report](#watcher-dashboard).
-There is no listening server or database.
+**Self-hosted CI for GitHub, without webhooks.** Run checks on a Docker host
+behind NAT or a firewall. One watcher polls your branches, runs each check in
+a fresh container and posts native **GitHub commit statuses**. No inbound ports,
+listening server or database.
 
-[Deployment and verification plan](PRODUCTION.md) · [Check file](#the-poll-ciyml-file) · [Operations](#operating-poll-ci)
+The [public GHCR image](https://github.com/extremeshok/poll-ci/pkgs/container/poll-ci)
+includes the watcher, Go, Node.js, Python, native build tools, ShellCheck,
+Hadolint and Gitleaks for Linux AMD64 and ARM64. Use it for checks or choose
+your own image.
 
+**[See it run](https://extremeshok.github.io/poll-ci/#how-it-works)** ·
+**[Choose a starter config](https://extremeshok.github.io/poll-ci/#quickstart)** ·
+[Quickstart](#quickstart) · [Bundled tools](#watcher-and-build-commands-in-one-image) ·
+[Contribute](CONTRIBUTING.md)
+
+[![Release](https://img.shields.io/github/v/release/extremeshok/poll-ci)](https://github.com/extremeshok/poll-ci/releases)
+[![Container image](https://img.shields.io/badge/ghcr.io-poll--ci-blue?logo=docker&logoColor=white)](https://github.com/extremeshok/poll-ci/pkgs/container/poll-ci)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+Try the bundled tools with just Docker. These commands need no GitHub token or
+Docker socket mount.
+
+```sh
+image=ghcr.io/extremeshok/poll-ci:v1.7.0
+docker run --rm --user runner "$image" go version
+docker run --rm --user runner "$image" shellcheck --version
 ```
- push ─▶ GitHub ◀── git ls-remote (every POLL_INTERVAL) ── poll-ci
-                ◀── POST commit status ──────────────────────┘  │
-                                                                 ▼
-                                            docker run <your image>: ci/test ✓  ci/lint ✗
-```
-
-![release](https://img.shields.io/github/v/release/extremeshok/poll-ci)
-![license](https://img.shields.io/badge/license-MIT-blue)
-![go](https://img.shields.io/badge/go-1.26-00ADD8)
-![image](https://img.shields.io/badge/ghcr.io-poll--ci-blue?logo=docker&logoColor=white)
-![ports](https://img.shields.io/badge/inbound%20ports-none-success)
 
 ---
 
@@ -29,7 +36,7 @@ There is no listening server or database.
 
 - [Why poll-ci](#why-poll-ci)
 - [How it works](#how-it-works)
-- [Quickstart (60 seconds)](#quickstart-60-seconds)
+- [Quickstart](#quickstart)
 - [Tutorial: your first green check](#tutorial-your-first-green-check)
 - [The `.poll-ci.yml` file](#the-poll-ciyml-file)
 - [Run build commands with Docker](#watcher-and-build-commands-in-one-image)
@@ -44,34 +51,32 @@ There is no listening server or database.
 - [Limitations](#limitations)
 - [FAQ](#faq)
 - [Building from source](#building-from-source)
+- [Deployment and verification plan](PRODUCTION.md)
+- [Contributing](CONTRIBUTING.md)
 - [License](#license)
 
 ---
 
 ## Why poll-ci
 
-For when **GitHub Actions is blocked, metered, or out of credits**, when you're
-**behind NAT or a firewall** with no inbound ports to spare, or when you just
-want green check-marks without standing up infrastructure.
+If you already have a Docker host, you can use its CPU and storage for
+GitHub checks. A home lab, private VM or machine behind a firewall works as
+long as it can reach GitHub and the registries your checks need. If GitHub
+Actions minutes are tight, move your build and test commands into
+`.poll-ci.yml`. The watcher uses its own check format and cannot execute
+Actions workflow files.
 
-Self-hosted CIs (Woodpecker, Drone, Forgejo Actions, Jenkins) are powerful and
-much bigger: a server, agents, a web UI, a database, and inbound webhooks.
-poll-ci is the deliberate **minimal opposite** — it dials *out* to GitHub on a
-timer and reports back.
+- **One watcher for multiple repositories.** Point it at one branch or
+  [give it a list](#watching-multiple-repos). It remembers tested commits.
+- **Results where you review code.** Require the overall `ci` status or
+  individual checks before merging. Inspect the watcher from the
+  [terminal or an offline HTML report](#watcher-dashboard).
+- **A small configuration file.** Put named commands in `.poll-ci.yml`.
+  Run them in parallel, limit CPU and memory, or enable dependency caching.
 
-|                         | poll-ci            | GitHub Actions      | Woodpecker / Drone / Jenkins |
-|-------------------------|--------------------|---------------------|------------------------------|
-| Inbound ports / webhooks | **None** (polls)  | n/a (hosted)        | Webhooks (inbound)           |
-| Works behind NAT        | **Yes**            | Yes                 | Needs reachable endpoint     |
-| Infra to run            | **1 container**    | None (it's hosted)  | Server + agents + DB + UI    |
-| Dashboard               | Local HTML snapshot | Yes                 | Yes                          |
-| Config                  | Flat list of checks| YAML workflows      | Pipeline DSL                 |
-| Cost                    | Your compute       | Metered minutes     | Your compute                 |
-
-**Use poll-ci when** you have a handful of repos, want results posted to GitHub,
-and value "one small thing I fully understand" over features. **Reach for the
-bigger tools when** you need a hosted UI, fan-out matrices, artifacts, or a shared
-team CI platform.
+Polling trades instant triggers for outbound-only requests. Each sweep checks
+the branch tip, so intermediate commits can be skipped. Only watch branches
+whose authors you trust. See [Security](#security) and [Limitations](#limitations).
 
 ### What it does *not* do (on purpose)
 
@@ -84,7 +89,9 @@ Just a flat list of named checks. Keeping these out is the whole point.
 
 ## How it works
 
-Every `POLL_INTERVAL` seconds, for each watched branch:
+The watcher sweeps the configured branches, then waits `POLL_INTERVAL`
+seconds (60 by default) before starting the next sweep. For each branch it
+follows these steps.
 
 1. **Read HEAD** — `git ls-remote` returns the branch's tip SHA (a cheap
    outbound call). If poll-ci has already tested that SHA, it does nothing.
@@ -123,40 +130,49 @@ protection, shown in the PR merge box, and visible via the API.
 
 ---
 
-## Quickstart (60 seconds)
+<a id="quickstart-60-seconds"></a>
 
-You need Docker, a GitHub repo, and an exported `GITHUB_TOKEN` (see [Token setup](#token-setup)).
+## Quickstart
 
-```bash
-# 1. Get the engine image — pull the prebuilt multi-arch image:
-docker pull ghcr.io/extremeshok/poll-ci:latest
-#    (or build it yourself: git clone the repo and `docker build -t poll-ci .`)
+**1. Create a check file.** In a trusted repo, save the following as
+`.poll-ci.yml` at the root. This starter runs the bundled tools in any repo.
+For project tests, [pick a Go, Node.js, Python or lint example](https://extremeshok.github.io/poll-ci/#quickstart).
 
-# 2. Add a .poll-ci.yml to the repo you want to test (commit & push it):
-cat > .poll-ci.yml <<'YML'
-image: golang:1.26
+```yaml
+image: ghcr.io/extremeshok/poll-ci:v1.7.0
 checks:
-  - name: test
-    run: go test ./...
-YML
+  - name: tools
+    run: go version && node --version && python3 --version
+```
 
-# 3. Run the watcher
+**2. Validate locally.** From the repo root, run the following command.
+Docker pulls the image if needed. Validation checks the file without starting
+jobs or connecting to GitHub. Commit and push the file once it passes.
+
+```sh
+docker run --rm -v "$PWD:/repo:ro" -w /repo \
+  ghcr.io/extremeshok/poll-ci:v1.7.0 \
+  --validate .poll-ci.yml
+```
+
+**3. Start the watcher.** On a dedicated Docker host, export a
+[scoped `GITHUB_TOKEN`](#token-setup) with read access to contents and
+read/write access to commit statuses. Replace `you/your-repo` and `main`.
+The watcher controls the Docker daemon. [Only watch trusted branches](#security).
+
+```sh
 docker run -d --name poll-ci --restart always \
   -e GITHUB_TOKEN \
   -e REPO=you/your-repo \
   -e BRANCH=main \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v poll-ci-state:/var/lib/poll-ci \
-  ghcr.io/extremeshok/poll-ci:latest
+  ghcr.io/extremeshok/poll-ci:v1.7.0
 ```
 
-Push to that branch and, on the next sweep, the `ci/*`
-statuses appear on the commit — `pending` first, then `success`/`failure` —
-plus the overall `ci` rollup.
-
-Follow along with `docker logs -f poll-ci`. Later examples use `poll-ci`
-for a local build. The [container image guide](#container-images) explains
-how to verify the exact build for the dashboard and newer options.
+Follow the first sweep with `docker logs -f poll-ci`. Open the latest commit
+on GitHub to see `ci/tools` and the overall `ci` status. Replace the smoke test
+with your project's [own checks](#example-configs) and push again.
 
 > **The two volumes.** The Docker socket lets poll-ci start your check
 > containers (see [Security](#security)). The `poll-ci-state` volume persists
@@ -171,8 +187,8 @@ how to verify the exact build for the dashboard and newer options.
 > git clone https://github.com/extremeshok/poll-ci && sudo poll-ci/deploy/install.sh --build
 > ```
 >
-> It installs the systemd unit, pins the published image, and creates a 0600 env
-> file for your token — see [As a Docker service (systemd)](#as-a-docker-service-systemd).
+> It builds the local checkout, disables registry updates and creates a 0600
+> env file for your token — see [As a Docker service (systemd)](#as-a-docker-service-systemd).
 
 ---
 
@@ -199,8 +215,9 @@ checks:
 
 Commit and push it.
 
-**3. Start the watcher**, pointing it at your repo (run from a host with
-Docker; a throwaway VM is ideal — see [Security](#security)):
+**3. Start the watcher** on a [dedicated Docker host](#security) with your
+token exported as `GITHUB_TOKEN`. If the quickstart watcher is already
+watching this branch, skip to step 4.
 
 ```bash
 docker run -d --name poll-ci --restart always \
@@ -209,7 +226,7 @@ docker run -d --name poll-ci --restart always \
   -e POLL_INTERVAL=15 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v poll-ci-state:/var/lib/poll-ci \
-  poll-ci
+  ghcr.io/extremeshok/poll-ci:v1.7.0
 ```
 
 **4. Watch it work:**
@@ -225,8 +242,8 @@ docker logs -f poll-ci
 `gh api repos/you/your-repo/commits/main/status --jq '.state'`). You'll see
 `ci/hello` green, `ci/willfail` red, and the `ci` rollup red.
 
-**6. Make it green.** Remove the `willfail` check, push again, and within
-`POLL_INTERVAL` the commit goes all-green. That's it — you have CI.
+**6. Make it green.** Remove the `willfail` check and push again. When the
+watcher finishes testing the new tip, both `ci/hello` and `ci` should be green.
 
 ---
 
@@ -518,6 +535,19 @@ for alerts and delivery failures, even if the timer exited successfully.
 Copy one into your repo as `.poll-ci.yml`. Ready-made files live in
 [`examples/`](examples/).
 
+**Go and ShellCheck in one image** — [`examples/bundled`](examples/bundled/.poll-ci.yml)
+
+Use the [published poll-ci image](#watcher-and-build-commands-in-one-image)
+for both checks. This example expects a Go module and shell scripts under
+`deploy/`.
+
+```yaml
+image: ghcr.io/extremeshok/poll-ci:v1.7.0
+checks:
+  - { name: test, run: go test ./..., timeout: 600 }
+  - { name: shellcheck, run: shellcheck deploy/*.sh }
+```
+
 **Go** — [`examples/go`](examples/go/.poll-ci.yml)
 
 ```yaml
@@ -648,10 +678,10 @@ repos:
 docker run -d --name poll-ci --restart always \
   -e GITHUB_TOKEN \
   -e REPOS_FILE=/config/repos.yml \
-  -v $PWD/repos.yml:/config/repos.yml:ro \
+  -v "$PWD/repos.yml:/config/repos.yml:ro" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v poll-ci-state:/var/lib/poll-ci \
-  poll-ci
+  ghcr.io/extremeshok/poll-ci:v1.7.0
 ```
 
 ### Run a single commit and exit (`--once`)
@@ -666,7 +696,7 @@ undelivered results for the same commit.
 docker run --rm \
   -e GITHUB_TOKEN -e REPO=you/your-repo \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  poll-ci --once "$COMMIT_SHA"
+  ghcr.io/extremeshok/poll-ci:v1.7.0 --once "$COMMIT_SHA"
 ```
 
 `poll-ci --version` prints the build version.
@@ -677,14 +707,15 @@ docker run --rm \
 
 ### Container images
 
-This README describes the source checkout. Git releases and container
-tags are published separately. The `v1.5.0` Git release did not include
-a matching GHCR image. For this checkout's dashboard and validation
-flags, use a verified revision image or build locally. Confirm
-`poll-ci --version` and `poll-ci --help` before upgrading.
+The [GitHub Container Registry](https://github.com/extremeshok/poll-ci/pkgs/container/poll-ci)
+publishes images for `linux/amd64` and `linux/arm64`. The
+[v1.7.0 release notes](https://github.com/extremeshok/poll-ci/releases/tag/v1.7.0)
+list the image digest and the source revision printed by `--version`. This
+image includes validation, the offline dashboard and the build tools.
 
-Prebuilt, multi-arch (`linux/amd64` + `linux/arm64`) images are published to the
-GitHub Container Registry:
+This README tracks the source checkout. Git releases and container tags
+are published separately. For unreleased changes, build locally or verify
+the exact revision tag first.
 
 ```bash
 # From the checked-out revision, verify the candidate before using it.
@@ -702,7 +733,7 @@ Prefer building your own? `docker build -t poll-ci .` from a checkout — the
 
 ### docker run
 
-The [Quickstart](#quickstart-60-seconds) command, with `--restart always`, is a
+The [Quickstart](#quickstart) command, with `--restart always`, is a
 complete deployment. It survives reboots (Docker restarts the container) and
 restarts (the state volume means tested commits aren't re-run).
 
@@ -925,7 +956,7 @@ prevents a second writer. The `.status` file holds the dashboard snapshot.
 ```bash
 docker run --rm -e GITHUB_TOKEN -e REPO=you/your-repo \
   -v /var/run/docker.sock:/var/run/docker.sock \
-  poll-ci --once "$COMMIT_SHA"
+  ghcr.io/extremeshok/poll-ci:v1.7.0 --once "$COMMIT_SHA"
 ```
 
 For a targeted recovery or upgrade, follow the [operations plan](PRODUCTION.md).
@@ -1058,9 +1089,9 @@ HTTPS to GitHub. That's what makes it work behind NAT, on a laptop, or inside a
 locked-down network. The trade-off is polling latency.
 
 **Why not Woodpecker / Drone / Jenkins?**
-They're great and much bigger: server + agents + web UI + database + inbound
-webhooks. poll-ci is the **minimal opposite** — one binary in one container,
-outbound-only. Different tool for a different moment.
+Choose poll-ci for a single outbound watcher and a flat list of Docker
+checks. If you need a hosted build history, artifacts or complex pipelines,
+consider a platform that provides those features.
 
 **Does it survive restarts and reboots?**
 Yes. The tested-SHA set is persisted to the state volume and `--restart always`

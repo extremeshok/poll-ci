@@ -1,0 +1,8 @@
+# For a Go module with deployment scripts in deploy/. Adjust paths for your repo.
+image: ghcr.io/extremeshok/poll-ci:v1.7.0
+checks:
+  - name: test
+    run: go test ./...
+    timeout: 600
+  - name: shellcheck
+    run: shellcheck deploy/*.sh

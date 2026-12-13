@@ -1,0 +1,42 @@
+name: Bug report
+description: Show how to reproduce a problem with poll-ci.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Remove tokens, private repository names and sensitive output.
+        Please leave out full environment dumps and watcher state files.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What went wrong?
+      description: What did you expect, and what happened instead?
+      placeholder: The test finished successfully, but ci/test stayed pending on GitHub.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include the relevant watcher settings and the sequence of pushes, polls or restarts.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include the output of `poll-ci --version` or the image tag, your host OS and how you run poll-ci.
+      placeholder: Local build at commit abc1234, Linux arm64, Docker Compose
+  - type: textarea
+    id: config
+    attributes:
+      label: Minimal .poll-ci.yml
+      description: Paste only the checks and settings needed to reproduce the issue.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: Review the excerpt for secrets before posting.
+      render: text

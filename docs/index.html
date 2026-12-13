@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>poll-ci — Self-hosted CI for GitHub without webhooks</title>
+  <meta name="description" content="Run GitHub checks in Docker behind a firewall. poll-ci polls for commits and posts native statuses. One GHCR image includes the watcher, build tools and linters.">
+  <link rel="canonical" href="https://extremeshok.github.io/poll-ci/">
+  <link rel="icon" href="assets/poll-ci.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#fafaf6">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="poll-ci — Self-hosted CI. No webhooks.">
+  <meta property="og:description" content="Run GitHub checks on your own Docker host. Get the watcher, Go, Node.js, Python and linters in one image.">
+  <meta property="og:url" content="https://extremeshok.github.io/poll-ci/">
+  <meta property="og:image" content="https://extremeshok.github.io/poll-ci/assets/preview.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="poll-ci. Self-hosted CI for GitHub without webhooks. A tabby cat sleeps on a monitor showing a green check.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="preload" href="assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+  <script defer src="site.js"></script>
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareSourceCode",
+      "name": "poll-ci",
+      "url": "https://extremeshok.github.io/poll-ci/",
+      "codeRepository": "https://github.com/extremeshok/poll-ci",
+      "description": "Self-hosted continuous integration for GitHub using outbound polling and Docker.",
+      "programmingLanguage": "Go",
+      "license": "https://github.com/extremeshok/poll-ci/blob/main/LICENSE"
+    }
+  </script>
+</head>
+<body id="top">
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+    <symbol id="external" viewBox="0 0 20 20"><path d="M4 16 16 4M5 4h11v11"/></symbol>
+    <symbol id="arrow" viewBox="0 0 20 20"><path d="M2 10h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="play" viewBox="0 0 20 20"><path d="M5 3v14l12-7z"/></symbol>
+    <symbol id="replay-icon" viewBox="0 0 20 20"><path d="M3 3v5h5M3 8a7.3 7.3 0 1 1 .7 5.7"/></symbol>
+    <symbol id="copy" viewBox="0 0 20 20"><rect x="7" y="7" width="10" height="11" rx="1.5"/><path d="M12 4V2H3v11h1"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to content</a>
+  <header>
+    <div class="wrap bar">
+      <a href="#top" class="brand"><img src="assets/poll-ci.svg" alt="" width="36" height="32">poll-ci</a>
+      <nav aria-label="Main">
+        <a href="#how-it-works">How it works</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#tools">Bundled tools</a>
+        <a href="https://github.com/extremeshok/poll-ci#readme">Docs <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </nav>
+      <a class="button star" href="https://github.com/extremeshok/poll-ci">
+        <img src="assets/github.svg" width="20" height="20" alt="">Star on GitHub
+      </a>
+    </div>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap hero-grid">
+        <div>
+          <a class="release" href="https://github.com/extremeshok/poll-ci/pkgs/container/poll-ci">
+            <span class="led"></span>v1.7.0 <span class="divider"></span> Available on GHCR
+            <svg aria-hidden="true"><use href="#external"/></svg>
+          </a>
+          <h1 id="headline">Self-hosted CI.<br><span>No webhooks.</span></h1>
+          <p>poll-ci watches your GitHub repos, runs checks in Docker, and posts results directly on your commits. No inbound ports required.</p>
+          <div class="actions">
+            <a href="#quickstart" class="button primary">Get started <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+            <a href="#how-it-works" class="button" id="see-run"><svg aria-hidden="true"><use href="#play"/></svg>See it run</a>
+          </div>
+        </div>
+        <div class="art">
+          <img src="assets/watcher.webp" width="1402" height="1122" alt="A pixel art tabby snoozes on a retro computer displaying a green check mark." fetchpriority="high">
+        </div>
+      </div>
+    </section>
+
+    <aside class="bundle" aria-label="Tools in the poll-ci image">
+      <div class="wrap">
+        <span class="label">Bundled tools</span>
+        <ul>
+          <li><img src="assets/go.svg" alt="">Go</li>
+          <li><img src="assets/nodejs.svg" alt="">Node.js</li>
+          <li><img src="assets/python.svg" alt="">Python</li>
+          <li><img src="assets/git.svg" alt="">Git</li>
+          <li><img src="assets/docker.svg" alt="">Docker CLI</li>
+        </ul>
+        <a href="#tools">See all tools <svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      </div>
+    </aside>
+
+    <section id="how-it-works" class="wrap section split" aria-labelledby="how-title">
+      <div>
+        <h2 id="how-title">How it works</h2>
+        <ol class="steps">
+          <li><h3>Poll GitHub</h3>
+            <p>The watcher checks the branch tip over outbound HTTPS. By default it waits 60 seconds between sweeps.</p></li>
+          <li><h3>Run checks in Docker</h3>
+            <p>For a new commit, poll-ci reads <code>.poll-ci.yml</code> and runs each check in a fresh container.</p></li>
+          <li><h3>Report back to GitHub</h3>
+            <p>See a native status for each check and one overall <code>ci</code> result you can require before merging.</p></li>
+        </ol>
+      </div>
+      <div class="demo terminal" role="group" aria-label="Simulated example of a successful run">
+        <div class="terminal-bar">
+          <span class="lights" aria-hidden="true"></span>Simulated run
+          <button type="button" id="replay" hidden><svg aria-hidden="true"><use href="#replay-icon"/></svg>Replay</button>
+        </div>
+        <div class="output">
+          <div><span class="green">$</span> docker logs -f poll-ci</div>
+          <div data-phase="1"><span class="soft">watching</span> demo/api@main</div>
+          <div data-phase="1"><span class="soft">new commit</span> <span class="gold">a1b2c3d</span></div>
+          <div data-phase="2" class="checks">
+            <div><span class="green">✓</span> ci/build <span class="soft">passed in 5s</span></div>
+            <div><span class="green">✓</span> ci/vet <span class="soft">passed in 7s</span></div>
+            <div><span class="green">✓</span> ci/test <span class="soft">passed in 12s</span></div>
+          </div>
+          <div data-phase="3" class="result"><span class="green">✓</span> GitHub · ci <span class="green">all 3 checks passed</span></div>
+        </div>
+        <span class="sr" role="status" id="run-status"></span>
+      </div>
+    </section>
+
+    <section class="wash" id="quickstart" aria-labelledby="quick-title">
+      <div class="wrap section">
+        <h2 id="quick-title">Quickstart</h2>
+        <p class="intro">Start with Docker and a local checkout. The first two steps need no GitHub token.</p>
+        <div class="split instructions">
+          <div>
+            <h3>1. Choose your checks</h3>
+            <p>Each example uses the watcher image and its <a href="#tools">bundled tools</a>. Save the file at the root of your repo as <code>.poll-ci.yml</code>. If your browser drops the leading dot, rename the file to add it back.</p>
+            <p id="instructions">The starter prints tool versions in a fresh container and works with any repo.</p>
+          </div>
+          <div class="example">
+            <div class="choices" role="group" aria-label="Example check file" hidden>
+              <button type="button" aria-pressed="true">Starter</button>
+              <button type="button" aria-pressed="false">Go</button>
+              <button type="button" aria-pressed="false">Node.js</button>
+              <button type="button" aria-pressed="false">Python</button>
+              <button type="button" aria-pressed="false">Lint</button>
+            </div>
+            <div class="terminal">
+              <div class="terminal-bar">.poll-ci.yml
+                <a id="download" hidden>Download</a>
+                <button type="button" class="copy" hidden><svg aria-hidden="true"><use href="#copy"/></svg><span>Copy</span></button>
+              </div>
+              <pre tabindex="0"><code id="config">image: ghcr.io/extremeshok/poll-ci:v1.7.0
+checks:
+  - name: tools
+    run: |
+      go version
+      node --version
+      python3 --version</code></pre>
+            </div>
+          </div>
+        </div>
+        <div class="split instructions">
+          <div>
+            <h3>2. Validate the file</h3>
+            <p>Run this from the repo root. It checks the YAML without running any jobs. Once it passes, commit and push the file.</p>
+          </div>
+          <div class="terminal">
+            <div class="terminal-bar">Terminal
+              <button type="button" class="copy" hidden><svg aria-hidden="true"><use href="#copy"/></svg><span>Copy</span></button>
+            </div>
+            <pre tabindex="0"><code>docker run --rm -v "$PWD:/repo:ro" -w /repo \
+  ghcr.io/extremeshok/poll-ci:v1.7.0 \
+  --validate .poll-ci.yml</code></pre>
+          </div>
+        </div>
+        <div class="split instructions">
+          <div>
+            <h3>3. Start the watcher</h3>
+            <p>On a dedicated Docker host, export <code>GITHUB_TOKEN</code> with <a href="https://github.com/extremeshok/poll-ci#token-setup">read access to contents and read/write access to commit statuses</a>. Replace <code>owner/repo</code> and <code>main</code> in the command.</p>
+            <p>The watcher controls the Docker daemon. Only watch branches you trust. <a href="https://github.com/extremeshok/poll-ci#security">Read the security guide</a>.</p>
+          </div>
+          <div class="terminal">
+            <div class="terminal-bar">Terminal
+              <button type="button" class="copy" hidden><svg aria-hidden="true"><use href="#copy"/></svg><span>Copy</span></button>
+            </div>
+            <pre tabindex="0"><code>docker run -d --name poll-ci --restart always \
+  -e GITHUB_TOKEN \
+  -e REPO=owner/repo -e BRANCH=main \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v poll-ci-state:/var/lib/poll-ci \
+  ghcr.io/extremeshok/poll-ci:v1.7.0</code></pre>
+          </div>
+        </div>
+        <p class="next">Check the latest commit on GitHub or run <code>docker logs -f poll-ci</code> to follow the first sweep. <a href="https://github.com/extremeshok/poll-ci#troubleshooting">Troubleshooting <svg aria-hidden="true"><use href="#external"/></svg></a></p>
+      </div>
+    </section>
+
+    <section class="section wrap" id="tools" aria-labelledby="tools-title">
+      <h2 id="tools-title">One image for the watcher and checks</h2>
+      <p class="intro">The <a href="https://github.com/extremeshok/poll-ci/pkgs/container/poll-ci">v1.7.0 image on GHCR</a> runs on Linux AMD64 and ARM64. You can also run its tools directly, without a GitHub token or Docker socket mount.</p>
+      <div class="split tools-grid">
+        <dl>
+          <dt>Languages &amp; builds</dt>
+          <dd>Go 1.27.5, Node.js 26.15.0 with headers, Python 3, GCC, G++, Make, pkg-config, Cairo, Pango, Pixman, JPEG and GIF development libraries.</dd>
+          <dt>Code checks</dt>
+          <dd>ShellCheck, Hadolint and Gitleaks.</dd>
+          <dt>Command line</dt>
+          <dd>Git, Docker CLI, Bash, curl, jq, OpenSSL, patch and flock.</dd>
+        </dl>
+        <div>
+          <div class="terminal">
+            <div class="terminal-bar">Try the image
+              <button type="button" class="copy" hidden><svg aria-hidden="true"><use href="#copy"/></svg><span>Copy</span></button>
+            </div>
+            <pre tabindex="0"><code>image=ghcr.io/extremeshok/poll-ci:v1.7.0
+docker pull "$image"
+docker run --rm --user runner "$image" go version
+docker run --rm --user runner "$image" node -v
+docker run --rm --user runner "$image" hadolint -v</code></pre>
+          </div>
+          <p>Projects supply their own package managers, including npm. You can also <a href="https://github.com/extremeshok/poll-ci#optional-tools">add verified tools</a> or use a <a href="https://github.com/extremeshok/poll-ci/tree/main/examples">different check image</a>.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap bar">
+      <a class="brand" href="#top"><img src="assets/poll-ci.svg" alt="" width="29" height="26">poll-ci</a>
+      <a href="https://github.com/extremeshok/poll-ci/blob/main/LICENSE">MIT license</a>
+      <nav aria-label="Project">
+        <a href="https://github.com/extremeshok/poll-ci/releases">Releases</a>
+        <a href="https://github.com/extremeshok/poll-ci/issues/new/choose">Report an issue</a>
+        <a href="https://github.com/extremeshok/poll-ci/blob/main/CONTRIBUTING.md">Contribute</a>
+        <a href="https://github.com/extremeshok/poll-ci">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>
