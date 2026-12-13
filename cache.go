@@ -1,6 +1,6 @@
 package main
 
-// cache.go — opt-out dependency caching. A clean "golden" cache is built once by
+// cache.go — opt-in dependency caching. A clean "golden" cache is built once by
 // an ecosystem-detected (or repo-declared) prime command in an isolated
 // container, then copied into every check container. Checks never write the
 // golden back, so it cannot be poisoned by a run or a PR; it only ever makes
@@ -9,12 +9,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -68,17 +68,19 @@ func (r *Runner) resolveCache(rc *RepoConfig, dir string) cachePlan {
 	if rc.Cache != nil && rc.Cache.Disabled {
 		return cachePlan{}
 	}
+	plan := detectCachePlan(dir)
 	if rc.Cache != nil && rc.Cache.Explicit {
-		return cachePlan{paths: dedupe(rc.Cache.Paths), prime: rc.Cache.Prime}
+		// Explicit commands can still depend on the repository lockfiles.
+		plan.paths, plan.prime = dedupe(rc.Cache.Paths), rc.Cache.Prime
 	}
-	return detectCachePlan(dir)
+	return plan
 }
 
 // detectCachePlan walks the checkout (bounded depth, skipping vcs/vendor/deps
 // directories) for ecosystem markers and builds a plan that primes EVERY module
 // found — so a monorepo's nested Go modules and JS workspaces are all warmed, not
 // just the repo root. The prime runs each module's populate command in its own
-// directory; one module's failure (|| true) doesn't abandon the rest.
+// directory; try every module, but only publish a complete prime.
 func detectCachePlan(dir string) cachePlan {
 	const maxDepth = 4
 	idx := make(map[string]int, len(ecoPresets))
@@ -105,9 +107,17 @@ func detectCachePlan(dir string) cachePlan {
 			}
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		if i, ok := idx[d.Name()]; ok {
 			dirsFor[i] = append(dirsFor[i], filepath.Dir(rel))
 			plan.markers = append(plan.markers, rel)
+		} else {
+			switch d.Name() {
+			case "go.sum", "go.work", "go.work.sum", "package.json", "pyproject.toml", "Cargo.toml":
+				plan.markers = append(plan.markers, rel)
+			}
 		}
 		return nil
 	})
@@ -124,14 +134,22 @@ func detectCachePlan(dir string) cachePlan {
 			}
 		}
 		for _, rd := range dirsFor[i] {
+			if strings.HasPrefix(rd, "-") {
+				rd = "./" + rd
+			}
 			if rd == "." {
-				primes = append(primes, p.cmd+" || true")
+				primes = append(primes, p.cmd+" || failed=1")
 			} else {
-				primes = append(primes, "(cd "+shQuote(rd)+" && "+p.cmd+") || true")
+				primes = append(primes, "(cd "+shQuote(rd)+" && "+p.cmd+") || failed=1")
 			}
 		}
 	}
-	plan.prime = strings.Join(primes, "; ")
+	if len(primes) > 0 {
+		// Some presets use only one of several paths depending on the tool
+		// version. Create the others empty so harvest can distinguish a real
+		// copy failure from an optional directory.
+		plan.prime = "mkdir -p " + strings.Join(plan.paths, " ") + "; failed=0; " + strings.Join(primes, "; ") + `; exit "$failed"`
+	}
 	return plan
 }
 
@@ -155,8 +173,8 @@ func dedupe(in []string) []string {
 // cacheMeta records what the golden cache was primed from, so it can be
 // re-primed exactly when dependencies change. Stored beside the cache.
 type cacheMeta struct {
-	LockHash string `json:"lock_hash"`
-	Primed   int64  `json:"primed_unix"`
+	InputHash string `json:"input_hash"`
+	Primed    int64  `json:"primed_unix"`
 }
 
 // prepareCache makes the golden cache for this run current (re-priming when this
@@ -173,55 +191,52 @@ func (r *Runner) prepareCache(ctx context.Context, ref Ref, image, dir string, p
 	lk.Lock()
 	defer lk.Unlock()
 
-	if canPrime && plan.prime != "" && r.cacheNeedsPrime(dir, root, plan) {
-		log.Printf("[%s] priming cache: %s", ref, strings.Join(plan.paths, ", "))
-		if err := r.primeCache(ctx, image, dir, root, plan); err != nil {
-			log.Printf("[%s] cache prime failed (continuing without it): %v", ref, oneLine(scrub(err.Error(), r.secrets...)))
-		} else {
-			r.writeCacheMeta(root, dir, plan)
+	if canPrime && plan.prime != "" {
+		hash := plan.inputHash(dir, image)
+		if r.cacheNeedsPrime(root, plan, hash) {
+			log.Printf("[%s] priming cache: %s", ref, strings.Join(plan.paths, ", "))
+			if err := r.primeCache(ctx, image, dir, root, plan, hash); err != nil {
+				log.Printf("[%s] cache prime failed (using previous cache if available): %v", ref, oneLine(scrub(err.Error(), r.secrets...)))
+			}
 		}
 	}
 
 	var mounts []cacheMount
 	for _, p := range plan.paths {
 		gdir := cachePathDir(root, p)
-		if fi, err := os.Stat(gdir); err == nil && fi.IsDir() {
+		if fi, err := os.Lstat(gdir); err == nil && fi.IsDir() {
 			mounts = append(mounts, cacheMount{hostDir: gdir, containerPath: p})
 		}
 	}
 	return mounts
 }
 
-// cacheNeedsPrime reports whether the golden cache must be (re)built: any path
-// missing, no recorded metadata, the lockfiles changed since the last prime, or
-// the refresh window lapsed.
-func (r *Runner) cacheNeedsPrime(dir, root string, plan cachePlan) bool {
+// Changes to the image reference, prime recipe, paths or lockfiles invalidate
+// a previous prime, even with CACHE_REFRESH_HOURS=0.
+func (plan cachePlan) inputHash(dir, image string) string {
+	inputs := []string{image, plan.prime, lockfileHash(dir, plan.markers)}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(append(inputs, plan.paths...), "\x00"))))
+}
+
+func (r *Runner) cacheNeedsPrime(root string, plan cachePlan, hash string) bool {
 	for _, p := range plan.paths {
-		if _, err := os.Stat(cachePathDir(root, p)); err != nil {
+		if fi, err := os.Lstat(cachePathDir(root, p)); err != nil || !fi.IsDir() {
 			return true
 		}
 	}
 	meta := r.readCacheMeta(root)
-	if meta == nil {
-		return true
-	}
-	if h := lockfileHash(dir, plan.markers); h != "" && h != meta.LockHash {
-		return true
-	}
-	if r.cfg.CacheRefresh > 0 && time.Since(time.Unix(meta.Primed, 0)) >= r.cfg.CacheRefresh {
-		return true
-	}
-	return false
+	return meta == nil || meta.InputHash != hash ||
+		(r.cfg.CacheRefresh > 0 && time.Since(time.Unix(meta.Primed, 0)) >= r.cfg.CacheRefresh)
 }
 
 // primeCache runs the plan's prime command in a clean container (seeded with any
 // existing golden so it updates incrementally rather than re-downloading), then
-// harvests each cache path out into its golden dir with an atomic swap.
-func (r *Runner) primeCache(ctx context.Context, image, dir, root string, plan cachePlan) error {
+// stages every cache path together before replacing the previous cache.
+func (r *Runner) primeCache(ctx context.Context, image, dir, root string, plan cachePlan, hash string) error {
 	cctx, cancel := context.WithTimeout(ctx, r.cfg.DefaultTimeout)
 	defer cancel()
 
-	cid, err := r.dockerCreate(cctx, image, plan.prime, "", r.cfg.CheckMemory)
+	cid, err := r.dockerCreate(cctx, image, plan.prime, r.cfg.CheckCPUs, r.cfg.CheckMemory)
 	if err != nil {
 		return fmt.Errorf("create: %v", err)
 	}
@@ -232,7 +247,7 @@ func (r *Runner) primeCache(ctx context.Context, image, dir, root string, plan c
 	}
 	for _, p := range plan.paths {
 		gdir := cachePathDir(root, p)
-		if fi, err := os.Stat(gdir); err == nil && fi.IsDir() {
+		if fi, err := os.Lstat(gdir); err == nil && fi.IsDir() {
 			if err := r.dockerCopyDirIn(cctx, gdir, cid, p); err != nil {
 				log.Printf("cache: seed %s: %v", p, oneLine(err.Error()))
 			}
@@ -248,48 +263,50 @@ func (r *Runner) primeCache(ctx context.Context, image, dir, root string, plan c
 		return fmt.Errorf("prime command exited %d", code)
 	}
 
-	for _, p := range plan.paths {
-		if err := r.harvestCachePath(cctx, cid, p, root); err != nil {
-			log.Printf("cache: harvest %s: %v", p, oneLine(err.Error()))
-		}
-	}
-	return nil
+	return r.harvestCache(cctx, cid, root, plan.paths, hash)
 }
 
-// harvestCachePath copies one cache path out of the prime container into its
-// golden dir, swapping atomically so a concurrent copy-in never sees a torn dir.
-func (r *Runner) harvestCachePath(ctx context.Context, cid, containerPath, root string) error {
-	golden := cachePathDir(root, containerPath)
-	tmp := golden + ".tmp"
-	os.RemoveAll(tmp)
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
+// Keep the previous cache and metadata together if any harvest step fails.
+func (r *Runner) harvestCache(ctx context.Context, cid, root string, paths []string, hash string) error {
+	tmp := root + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
 		return err
 	}
-	if _, errb, err := r.dockerRun(ctx, "cp", cid+":"+containerPath+"/.", tmp); err != nil {
-		os.RemoveAll(tmp)
-		return fmt.Errorf("%v: %s", err, oneLine(errb))
-	}
-	old := golden + ".old"
-	os.RemoveAll(old)
-	if _, err := os.Stat(golden); err == nil {
-		if err := os.Rename(golden, old); err != nil {
-			os.RemoveAll(tmp)
+	defer os.RemoveAll(tmp)
+	for _, p := range paths {
+		dst := cachePathDir(tmp, p)
+		if err := os.MkdirAll(dst, 0o700); err != nil {
 			return err
 		}
+		if _, errb, err := r.dockerRun(ctx, "cp", cid+":"+p+"/.", dst); err != nil {
+			return fmt.Errorf("harvest %s: %v: %s", p, err, oneLine(errb))
+		}
 	}
-	if err := os.Rename(tmp, golden); err != nil {
-		os.Rename(old, golden) // best-effort restore
-		os.RemoveAll(tmp)
+	meta := cacheMeta{InputHash: hash, Primed: time.Now().Unix()}
+	if err := writeJSONFile(filepath.Join(tmp, "meta.json"), meta); err != nil {
 		return err
 	}
-	os.RemoveAll(old)
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	old := root + ".old"
+	if err := os.RemoveAll(old); err != nil {
+		return err
+	}
+	if err := os.Rename(root, old); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(tmp, root); err != nil {
+		os.Rename(old, root) // best-effort restore
+		return err
+	}
+	return os.RemoveAll(old)
 }
 
 // dockerCopyDirIn streams a host directory into a container at containerPath via
 // `docker cp -` (a tar extracted at /), mirroring dockerCopyIn for the checkout.
 func (r *Runner) dockerCopyDirIn(ctx context.Context, hostDir, cid, containerPath string) error {
-	cmd := exec.CommandContext(ctx, r.cfg.DockerBin, "cp", "-", cid+":/")
+	cmd := command(ctx, r.cfg.DockerBin, "cp", "-", cid+":/")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -323,24 +340,6 @@ func (r *Runner) readCacheMeta(root string) *cacheMeta {
 		return nil
 	}
 	return &m
-}
-
-func (r *Runner) writeCacheMeta(root, dir string, plan cachePlan) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		log.Printf("cache: meta dir %s: %v", root, err)
-		return
-	}
-	m := cacheMeta{LockHash: lockfileHash(dir, plan.markers), Primed: time.Now().Unix()}
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := filepath.Join(root, "meta.json.tmp")
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		log.Printf("cache: meta write: %v", err)
-		return
-	}
-	os.Rename(tmp, filepath.Join(root, "meta.json"))
 }
 
 // cacheLock returns the per-cache-key mutex, serializing prime/harvest so two

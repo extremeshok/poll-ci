@@ -7,12 +7,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,10 +33,13 @@ type GitHub struct {
 	token   string
 	apiBase string
 	http    *http.Client
+
+	// All concurrent workers share a token and consequently a rate limit.
+	mu       sync.Mutex
+	resumeAt time.Time
 }
 
-// apiError is a non-2xx GitHub API response. RetryAfter is non-zero when the
-// response carried a Retry-After header (GitHub's secondary rate limiting).
+// apiError reports an unexpected GitHub response or an active rate limit.
 type apiError struct {
 	Code       int
 	RetryAfter time.Duration
@@ -41,13 +48,27 @@ type apiError struct {
 
 func (e *apiError) Error() string { return e.Msg }
 
-// apiErr drains the response body and wraps a non-2xx response as an *apiError.
-func apiErr(resp *http.Response, what string) error {
+// apiErr bounds error bodies and honors both GitHub rate limit formats.
+func apiErr(resp *http.Response, what string, secrets ...string) *apiError {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	e := &apiError{Code: resp.StatusCode, Msg: fmt.Sprintf("%s: %s: %s", what, resp.Status, bytes.TrimSpace(msg))}
+	e := &apiError{Code: resp.StatusCode, Msg: scrub(oneLine(fmt.Sprintf("%s: %s: %s", what, resp.Status, msg)), secrets...)}
 	if s := resp.Header.Get("Retry-After"); s != "" {
-		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 && n <= maxSeconds {
 			e.RetryAfter = time.Duration(n) * time.Second
+		} else if when, err := http.ParseTime(s); err == nil {
+			e.RetryAfter = max(time.Until(when), 0)
+		}
+	}
+	if e.Code == http.StatusTooManyRequests || e.Code == http.StatusForbidden {
+		exhausted := resp.Header.Get("X-RateLimit-Remaining") == "0"
+		if exhausted {
+			if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+				e.RetryAfter = max(e.RetryAfter, time.Until(time.Unix(reset, 0)))
+			}
+		}
+		if e.RetryAfter == 0 && (exhausted || e.Code == http.StatusTooManyRequests ||
+			strings.Contains(strings.ToLower(string(msg)), "secondary rate limit")) {
+			e.RetryAfter = time.Minute
 		}
 	}
 	return e
@@ -75,9 +96,62 @@ func retryable(err error) (wait time.Duration, ok bool) {
 func NewGitHub(token, apiBase string) *GitHub {
 	return &GitHub{
 		token:   token,
-		apiBase: apiBase,
-		http:    &http.Client{Timeout: 30 * time.Second},
+		apiBase: strings.TrimRight(apiBase, "/"),
+		http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			// Never send the token to another origin, downgrade HTTPS, or
+			// misinterpret a GET after a redirected PATCH as successful promotion.
+			first := via[0]
+			if len(via) >= 10 || req.Method != first.Method || req.URL.Scheme != first.URL.Scheme ||
+				!strings.EqualFold(req.URL.Host, first.URL.Host) || req.URL.User != nil {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		}},
 	}
+}
+
+// request centralizes error handling and token-wide backoff. Returning the
+// remaining delay lets the caller decide whether a retry fits its deadline.
+func (g *GitHub) request(ctx context.Context, method, endpoint, what string, body []byte, want int, dst any) error {
+	g.mu.Lock()
+	wait := time.Until(g.resumeAt)
+	g.mu.Unlock()
+	if wait > 0 {
+		return &apiError{Code: http.StatusTooManyRequests, RetryAfter: wait, Msg: "GitHub rate limited, retry in " + wait.Round(time.Second).String()}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	g.setHeaders(req)
+	resp, err := g.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != want {
+		e := apiErr(resp, what, g.token, g.basicCredential())
+		if (e.Code == http.StatusForbidden || e.Code == http.StatusTooManyRequests) && e.RetryAfter > 0 {
+			until := time.Now().Add(e.RetryAfter)
+			g.mu.Lock()
+			if until.After(g.resumeAt) {
+				g.resumeAt = until
+			}
+			g.mu.Unlock()
+		}
+		return e
+	}
+	if dst != nil {
+		return json.NewDecoder(resp.Body).Decode(dst)
+	}
+	// Drain ordinary success responses for connection reuse.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return nil
+}
+
+func (g *GitHub) basicCredential() string {
+	return base64.StdEncoding.EncodeToString([]byte("x-access-token:" + g.token))
 }
 
 // SetStatus posts a commit status: POST /repos/{owner}/{repo}/statuses/{sha}.
@@ -86,24 +160,10 @@ func (g *GitHub) SetStatus(ctx context.Context, ref Ref, sha, state, statusConte
 	body, _ := json.Marshal(map[string]string{
 		"state":       state,
 		"context":     statusContext,
-		"description": truncate(description, 140), // GitHub caps description at 140 chars
+		"description": truncate(scrub(oneLine(description), g.token, g.basicCredential()), 140), // GitHub caps description at 140 chars
 	})
 	url := fmt.Sprintf("%s/repos/%s/%s/statuses/%s", g.apiBase, ref.Owner, ref.Name, sha)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	g.setHeaders(req)
-
-	resp, err := g.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusCreated {
-		return apiErr(resp, fmt.Sprintf("set status %s=%s", statusContext, state))
-	}
-	return nil
+	return g.request(ctx, http.MethodPost, url, fmt.Sprintf("set status %s=%s", statusContext, state), body, http.StatusCreated, nil)
 }
 
 // Status is a commit status (the latest per context, after ListStatuses dedupes).
@@ -113,36 +173,23 @@ type Status struct {
 }
 
 // ListStatuses returns the latest status per context for a SHA. The endpoint
-// lists every historical status newest-first, paginated; three pages is far
-// beyond any sane number of contexts.
+// lists every historical status newest-first. A busy SHA can exceed three
+// pages even with very few distinct contexts.
 func (g *GitHub) ListStatuses(ctx context.Context, ref Ref, sha string) ([]Status, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	seen := map[string]bool{}
 	var out []Status
-	for page := 1; page <= 3; page++ {
+	for page := 1; ; page++ {
 		url := fmt.Sprintf("%s/repos/%s/%s/commits/%s/statuses?per_page=100&page=%d", g.apiBase, ref.Owner, ref.Name, sha, page)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return nil, err
-		}
-		g.setHeaders(req)
-		resp, err := g.http.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			err := apiErr(resp, "list statuses")
-			resp.Body.Close()
-			return nil, err
-		}
 		var raw []Status
-		err = json.NewDecoder(resp.Body).Decode(&raw)
-		resp.Body.Close()
-		if err != nil {
+		if err := g.request(ctx, http.MethodGet, url, "list statuses", nil, http.StatusOK, &raw); err != nil {
 			return nil, err
 		}
 		for _, st := range raw {
-			if !seen[st.Context] {
-				seen[st.Context] = true
+			key := strings.ToLower(st.Context)
+			if !seen[key] {
+				seen[key] = true
 				out = append(out, st)
 			}
 		}
@@ -166,22 +213,6 @@ func (g *GitHub) ListOpenPRs(ctx context.Context, ref Ref) ([]PR, error) {
 	var prs []PR
 	for page := 1; page <= 10; page++ {
 		url := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100&page=%d", g.apiBase, ref.Owner, ref.Name, page)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err != nil {
-			return nil, err
-		}
-		g.setHeaders(req)
-
-		resp, err := g.http.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusOK {
-			err := apiErr(resp, "list PRs")
-			resp.Body.Close()
-			return nil, err
-		}
-
 		var raw []struct {
 			Number int `json:"number"`
 			Head   struct {
@@ -191,9 +222,7 @@ func (g *GitHub) ListOpenPRs(ctx context.Context, ref Ref) ([]PR, error) {
 				} `json:"repo"`
 			} `json:"head"`
 		}
-		err = json.NewDecoder(resp.Body).Decode(&raw)
-		resp.Body.Close()
-		if err != nil {
+		if err := g.request(ctx, http.MethodGet, url, "list PRs", nil, http.StatusOK, &raw); err != nil {
 			return nil, err
 		}
 		for _, r := range raw {
@@ -211,26 +240,12 @@ func (g *GitHub) ListOpenPRs(ctx context.Context, ref Ref) ([]PR, error) {
 // intermediates of a push).
 func (g *GitHub) CompareCommits(ctx context.Context, ref Ref, base, head string) ([]string, error) {
 	url := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", g.apiBase, ref.Owner, ref.Name, base, head)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	g.setHeaders(req)
-
-	resp, err := g.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, apiErr(resp, fmt.Sprintf("compare %s...%s", short(base), short(head)))
-	}
 	var raw struct {
 		Commits []struct {
 			SHA string `json:"sha"`
 		} `json:"commits"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := g.request(ctx, http.MethodGet, url, fmt.Sprintf("compare %s...%s", short(base), short(head)), nil, http.StatusOK, &raw); err != nil {
 		return nil, err
 	}
 	shas := make([]string, 0, len(raw.Commits))
@@ -244,50 +259,24 @@ func (g *GitHub) CompareCommits(ctx context.Context, ref Ref, base, head string)
 // rejects a non-fast-forward update with 422). It creates the branch if it does
 // not exist yet. Needs the token to have "Contents: write".
 func (g *GitHub) FastForwardRef(ctx context.Context, ref Ref, branch, sha string) error {
-	url := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", g.apiBase, ref.Owner, ref.Name, branch)
+	if !validBranch(branch) {
+		return fmt.Errorf("invalid promotion branch %q", branch)
+	}
+	parts := strings.Split(branch, "/")
+	for i := range parts {
+		parts[i] = url.PathEscape(parts[i])
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/git/refs/heads/%s", g.apiBase, ref.Owner, ref.Name, strings.Join(parts, "/"))
 	body, _ := json.Marshal(map[string]any{"sha": sha, "force": false})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, url, bytes.NewReader(body))
-	if err != nil {
-		return err
+	err := g.request(ctx, http.MethodPatch, endpoint, fmt.Sprintf("fast-forward %s to %s", branch, short(sha)), body, http.StatusOK, nil)
+	var ae *apiError
+	// Never fall back to creating on a non-fast-forward refusal.
+	if errors.As(err, &ae) && ae.Code == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(ae.Msg), "reference does not exist") {
+		endpoint = fmt.Sprintf("%s/repos/%s/%s/git/refs", g.apiBase, ref.Owner, ref.Name)
+		body, _ = json.Marshal(map[string]string{"ref": "refs/heads/" + branch, "sha": sha})
+		return g.request(ctx, http.MethodPost, endpoint, fmt.Sprintf("create %s at %s", branch, short(sha)), body, http.StatusCreated, nil)
 	}
-	g.setHeaders(req)
-
-	resp, err := g.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return nil
-	}
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	// A 422 mentioning a missing reference means the branch is new — create it.
-	if resp.StatusCode == http.StatusUnprocessableEntity && bytes.Contains(bytes.ToLower(msg), []byte("does not exist")) {
-		return g.createRef(ctx, ref, branch, sha)
-	}
-	return fmt.Errorf("fast-forward %s to %s: %s: %s", branch, short(sha), resp.Status, bytes.TrimSpace(msg))
-}
-
-// createRef creates refs/heads/branch pointing at sha.
-func (g *GitHub) createRef(ctx context.Context, ref Ref, branch, sha string) error {
-	url := fmt.Sprintf("%s/repos/%s/%s/git/refs", g.apiBase, ref.Owner, ref.Name)
-	body, _ := json.Marshal(map[string]string{"ref": "refs/heads/" + branch, "sha": sha})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	g.setHeaders(req)
-
-	resp, err := g.http.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusCreated {
-		return nil
-	}
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-	return fmt.Errorf("create %s at %s: %s: %s", branch, short(sha), resp.Status, bytes.TrimSpace(msg))
+	return err
 }
 
 func (g *GitHub) setHeaders(req *http.Request) {
@@ -295,7 +284,7 @@ func (g *GitHub) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", "poll-ci")
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		req.Header.Set("Content-Type", "application/json")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -19,8 +20,7 @@ import (
 // extraction inside the Linux check container.
 func writeTar(w io.Writer, src, prefix string) error {
 	tw := tar.NewWriter(w)
-	defer tw.Close()
-	return filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
+	err := filepath.Walk(src, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
@@ -61,30 +61,52 @@ func writeTar(w io.Writer, src, prefix string) error {
 		_, err = io.Copy(tw, f)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	// Closing writes padding and the archive footer and can itself fail.
+	return tw.Close()
 }
 
 // tailBuffer keeps only the last `max` bytes written — bounds memory for chatty checks.
 type tailBuffer struct {
-	max int
-	buf []byte
+	max  int
+	buf  []byte
+	next int // when full, oldest byte in the ring
 }
 
 func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > t.max {
-		t.buf = t.buf[len(t.buf)-t.max:]
+	n := len(p)
+	if t.max <= 0 {
+		return n, nil
 	}
-	return len(p), nil
+	if n >= t.max {
+		t.buf = append(t.buf[:0], p[n-t.max:]...)
+		t.next = 0
+		return n, nil
+	}
+	// Grow lazily, then overwrite in place. A noisy check shouldn't cause
+	// repeated allocations proportional to the full log buffer.
+	fill := min(n, t.max-len(t.buf))
+	t.buf = append(t.buf, p[:fill]...)
+	if p = p[fill:]; len(p) > 0 {
+		written := copy(t.buf[t.next:], p)
+		copy(t.buf, p[written:])
+		t.next = (t.next + len(p)) % t.max
+	}
+	return n, nil
 }
 
-func (t *tailBuffer) String() string { return string(t.buf) }
+func (t *tailBuffer) appendTo(sb *strings.Builder) {
+	sb.Grow(len(t.buf))
+	sb.Write(t.buf[t.next:])
+	sb.Write(t.buf[:t.next])
+}
 
-// instanceID derives a stable per-instance tag from the state file path, so
-// containers can be labeled and swept at startup without ever touching a
-// co-located poll-ci instance's containers on a shared Docker daemon.
-func instanceID(stateFile string) string {
-	sum := sha256.Sum256([]byte(stateFile))
-	return hex.EncodeToString(sum[:4])
+func (t *tailBuffer) String() string {
+	var sb strings.Builder
+	t.appendTo(&sb)
+	return sb.String()
 }
 
 // short abbreviates a SHA to 7 characters for logging.
@@ -95,8 +117,12 @@ func short(sha string) string {
 	return sha
 }
 
-// oneLine collapses all runs of whitespace (including newlines) to single spaces.
-func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+// Drop terminal formatting from status descriptions and error summaries.
+var terminalEscapes = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]|[\\x00-\\x08\\x0e-\\x1f\\x7f]")
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(terminalEscapes.ReplaceAllString(s, "")), " ")
+}
 
 // lastLine returns the last non-empty line of s — the most useful summary line.
 func lastLine(s string) string {
@@ -140,17 +166,30 @@ func cachePathDir(root, containerPath string) string {
 // exist) into a stable token, so a golden cache can be re-primed exactly when
 // dependencies change. Returns "" when none of the files exist.
 func lockfileHash(dir string, files []string) string {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return ""
+	}
+	defer root.Close()
 	h := sha256.New()
 	any := false
 	for _, f := range files {
-		data, err := os.ReadFile(filepath.Join(dir, f))
+		info, err := root.Lstat(f)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		file, err := root.Open(f)
 		if err != nil {
 			continue
 		}
 		any = true
 		h.Write([]byte(f))
 		h.Write([]byte{0})
-		h.Write(data)
+		_, err = io.Copy(h, file)
+		file.Close()
+		if err != nil {
+			return ""
+		}
 		h.Write([]byte{0})
 	}
 	if !any {
@@ -167,7 +206,7 @@ func lockfileHash(dir string, files []string) string {
 type blockBuffer struct {
 	mu        sync.Mutex
 	max       int
-	buf       []byte
+	tail      tailBuffer
 	truncated bool
 	flushed   bool
 }
@@ -175,12 +214,11 @@ type blockBuffer struct {
 func (b *blockBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.buf = append(b.buf, p...)
-	if len(b.buf) > b.max {
-		b.buf = b.buf[len(b.buf)-b.max:]
+	b.tail.max = b.max
+	if len(p) > b.max-len(b.tail.buf) {
 		b.truncated = true
 	}
-	return len(p), nil
+	return b.tail.Write(p)
 }
 
 // flush writes the captured output to w as one labeled block (a `===== label
@@ -197,10 +235,10 @@ func (b *blockBuffer) flush(w io.Writer, label string) {
 	var sb strings.Builder
 	sb.WriteString("===== " + label + " =====\n")
 	if b.truncated {
-		sb.WriteString("…(output head truncated; see docker logs for the full log)\n")
+		sb.WriteString("…(output truncated to the last part of the log)\n")
 	}
-	sb.Write(b.buf)
-	if n := len(b.buf); n > 0 && b.buf[n-1] != '\n' {
+	b.tail.appendTo(&sb)
+	if sb.String()[sb.Len()-1] != '\n' {
 		sb.WriteByte('\n')
 	}
 	io.WriteString(w, sb.String())

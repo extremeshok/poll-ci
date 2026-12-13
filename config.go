@@ -5,13 +5,23 @@ package main
 // watched repository. Deliberately flat: no stages, no matrices, no plugins.
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"log"
+	"math"
+	"net"
+	"net/url"
 	"os"
+	"path"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
 
 	"gopkg.in/yaml.v3"
 )
@@ -31,7 +41,7 @@ func (r Ref) String() string { return r.Repo() + "@" + r.Branch }
 
 // RunnerConfig is the engine configuration, read entirely from the environment.
 type RunnerConfig struct {
-	Token          string        // GITHUB_TOKEN (required)
+	Token          string        // GITHUB_TOKEN or GITHUB_TOKEN_FILE (required)
 	APIBase        string        // GITHUB_API (default https://api.github.com)
 	GitHost        string        // GIT_HOST  (default github.com)
 	Refs           []Ref         // from REPO+BRANCH or REPOS_FILE
@@ -97,6 +107,13 @@ func (c *Cache) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
 		return fmt.Errorf("cache: want `false` or a mapping {paths, prime}")
 	}
+	// Node.Decode does not inherit the outer decoder's KnownFields setting.
+	for i := 0; i < len(value.Content); i += 2 {
+		key := value.Content[i]
+		if key.Value != "paths" && key.Value != "prime" {
+			return fmt.Errorf("line %d: unknown cache field %q", key.Line, key.Value)
+		}
+	}
 	var r struct {
 		Paths []string `yaml:"paths"`
 		Prime string   `yaml:"prime"`
@@ -134,7 +151,7 @@ func (ck Check) cpuCost() float64 {
 		return 1
 	}
 	n, err := strconv.ParseFloat(ck.CPUs, 64)
-	if err != nil || n <= 0 {
+	if err != nil || !positiveFinite(n) {
 		return 1
 	}
 	return n
@@ -170,7 +187,7 @@ type Scan struct {
 	IgnoreUnfixed *bool  `yaml:"ignore-unfixed"` // trivy --ignore-unfixed (default true)
 	Path          string `yaml:"path"`           // sub-path under the repo to scan (default ".")
 	Timeout       int    `yaml:"timeout"`        // seconds; 0 → DefaultTimeout
-	CacheVolume   string `yaml:"cache-volume"`   // named volume for the trivy DB cache
+	CacheVolume   string `yaml:"cache-volume"`   // key for a branch-scoped trivy DB cache
 }
 
 // LoadRunnerConfig builds the engine configuration from environment variables.
@@ -179,7 +196,7 @@ func LoadRunnerConfig() (*RunnerConfig, error) {
 		Token:          os.Getenv("GITHUB_TOKEN"),
 		APIBase:        envOr("GITHUB_API", "https://api.github.com"),
 		GitHost:        envOr("GIT_HOST", "github.com"),
-		WorkDir:        os.Getenv("WORK_DIR"),
+		WorkDir:        defaultWorkDir(),
 		StateFile:      os.Getenv("STATE_FILE"),
 		DefaultImage:   envOr("DEFAULT_IMAGE", "alpine:latest"),
 		DockerBin:      envOr("DOCKER_BIN", "docker"),
@@ -191,13 +208,13 @@ func LoadRunnerConfig() (*RunnerConfig, error) {
 		CheckPids:      os.Getenv("CHECK_PIDS"),
 		PollInterval:   secondsOr("POLL_INTERVAL", 60),
 		DefaultTimeout: secondsOr("DEFAULT_TIMEOUT", 1800),
-		ImageRefresh:   time.Duration(intEnv("IMAGE_REFRESH_HOURS", 0)) * time.Hour,
+		ImageRefresh:   hoursOr("IMAGE_REFRESH_HOURS", 0),
 		Concurrency:    intEnv("CONCURRENCY", 1),
 
 		CheckConcurrency: intEnv("CHECK_CONCURRENCY", runtime.NumCPU()),
 		CheckCPUBudget:   floatEnv("CHECK_CPU_BUDGET", float64(runtime.NumCPU())),
 		CacheEnabled:     boolEnv("CACHE", false),
-		CacheRefresh:     time.Duration(intEnv("CACHE_REFRESH_HOURS", 24)) * time.Hour,
+		CacheRefresh:     hoursOr("CACHE_REFRESH_HOURS", 24),
 	}
 	if c.Concurrency < 1 {
 		c.Concurrency = 1
@@ -205,36 +222,42 @@ func LoadRunnerConfig() (*RunnerConfig, error) {
 	if c.CheckConcurrency < 1 {
 		c.CheckConcurrency = 1
 	}
-	if c.Token == "" {
-		return nil, fmt.Errorf("GITHUB_TOKEN is required")
+	if file := os.Getenv("GITHUB_TOKEN_FILE"); file != "" {
+		if c.Token != "" {
+			return nil, fmt.Errorf("set only one of GITHUB_TOKEN and GITHUB_TOKEN_FILE")
+		}
+		data, err := readConfigFile(file, false)
+		if err != nil {
+			return nil, fmt.Errorf("read GITHUB_TOKEN_FILE: %w", err)
+		}
+		c.Token = strings.TrimSpace(string(data))
 	}
-	// These become docker argv; same conservative charset as the scan: fields.
-	for _, f := range []struct{ name, val string }{
-		{"CHECK_MEMORY", c.CheckMemory}, {"CHECK_CPUS", c.CheckCPUs}, {"CHECK_PIDS", c.CheckPids},
-	} {
-		if f.val != "" && !safeArg(f.val) {
-			return nil, fmt.Errorf("%s contains unsupported characters: %q", f.name, f.val)
+	if c.Token == "" || c.Token == "REPLACE_WITH_TOKEN" || strings.IndexFunc(c.Token, func(r rune) bool { return r < '!' || r > '~' }) >= 0 {
+		return nil, fmt.Errorf("a valid GITHUB_TOKEN or GITHUB_TOKEN_FILE is required")
+	}
+	if !safeArg(c.DefaultImage) {
+		return nil, fmt.Errorf("invalid DEFAULT_IMAGE")
+	}
+	if c.CheckMemory != "" && !validMemory(c.CheckMemory) {
+		return nil, fmt.Errorf("CHECK_MEMORY must be a positive Docker memory limit, e.g. 2g")
+	}
+	if c.CheckCPUs != "" && !validCPUs(c.CheckCPUs) {
+		return nil, fmt.Errorf("CHECK_CPUS must be a positive number")
+	}
+	if c.CheckPids != "" {
+		if n, err := strconv.ParseUint(c.CheckPids, 10, 63); err != nil || n == 0 {
+			return nil, fmt.Errorf("CHECK_PIDS must be a positive integer")
 		}
 	}
 	c.APIBase = strings.TrimRight(c.APIBase, "/")
-
-	// Resolve a writable work directory: explicit WORK_DIR, else /var/lib/poll-ci,
-	// else a temp dir (handy when running the binary directly on a dev machine).
-	if c.WorkDir == "" {
-		for _, cand := range []string{"/var/lib/poll-ci", os.TempDir() + "/poll-ci"} {
-			if os.MkdirAll(cand, 0o755) == nil {
-				c.WorkDir = cand
-				break
-			}
-		}
-		if c.WorkDir == "" {
-			return nil, fmt.Errorf("could not create a work directory; set WORK_DIR")
-		}
-	} else if err := os.MkdirAll(c.WorkDir, 0o755); err != nil {
-		return nil, fmt.Errorf("WORK_DIR %q: %w", c.WorkDir, err)
+	api, err := url.Parse(c.APIBase)
+	if err != nil || api.Hostname() == "" || api.User != nil || api.RawQuery != "" || api.ForceQuery || api.Fragment != "" ||
+		(api.Scheme != "https" && !(api.Scheme == "http" && (api.Hostname() == "localhost" || net.ParseIP(api.Hostname()).IsLoopback()))) {
+		return nil, fmt.Errorf("GITHUB_API must be an HTTPS base URL without credentials, query or fragment (HTTP allowed on loopback)")
 	}
-	if c.StateFile == "" {
-		c.StateFile = c.WorkDir + "/state.json"
+	host, err := url.Parse("https://" + c.GitHost)
+	if err != nil || host.Hostname() == "" || host.Host != c.GitHost {
+		return nil, fmt.Errorf("GIT_HOST must be a hostname with optional port")
 	}
 
 	// Targets: either a single REPO+BRANCH, or a REPOS_FILE listing several.
@@ -243,7 +266,46 @@ func LoadRunnerConfig() (*RunnerConfig, error) {
 		return nil, err
 	}
 	c.Refs = refs
+
+	if err := os.MkdirAll(c.WorkDir, 0o700); err != nil {
+		return nil, fmt.Errorf("WORK_DIR %q: %w", c.WorkDir, err)
+	}
+	if os.Getenv("WORK_DIR") == "" {
+		// The fallback under a shared temp directory could be a pre-existing link.
+		if info, err := os.Lstat(c.WorkDir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("unsafe default work directory %q, set WORK_DIR", c.WorkDir)
+		}
+	}
+	if err := syscall.Access(c.WorkDir, writeAndSearch); err != nil {
+		return nil, fmt.Errorf("WORK_DIR %q is not writable: %w", c.WorkDir, err)
+	}
+	if c.StateFile == "" {
+		c.StateFile = filepath.Join(c.WorkDir, "state.json")
+	}
 	return c, nil
+}
+
+const writeAndSearch = 3 // POSIX W_OK | X_OK on a directory
+
+// Resolve paths without creating directories or reading credentials. The
+// daemon, status and health commands must always select the same state file.
+func defaultWorkDir() string {
+	if dir := os.Getenv("WORK_DIR"); dir != "" {
+		return dir
+	}
+	const persistent = "/var/lib/poll-ci"
+	if err := syscall.Access(persistent, writeAndSearch); err == nil ||
+		(os.IsNotExist(err) && syscall.Access(filepath.Dir(persistent), writeAndSearch) == nil) {
+		return persistent
+	}
+	return filepath.Join(os.TempDir(), "poll-ci")
+}
+
+func defaultStatePath() string {
+	if file := os.Getenv("STATE_FILE"); file != "" {
+		return file
+	}
+	return filepath.Join(defaultWorkDir(), "state.json")
 }
 
 // loadRefs reads REPO/BRANCH or REPOS_FILE into a list of Refs.
@@ -268,7 +330,7 @@ func loadRefs() ([]Ref, error) {
 //	  - repo: owner/name
 //	    branch: main
 func loadReposFile(path string) ([]Ref, error) {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path, false)
 	if err != nil {
 		return nil, fmt.Errorf("read REPOS_FILE: %w", err)
 	}
@@ -278,13 +340,14 @@ func loadReposFile(path string) ([]Ref, error) {
 			Branch string `yaml:"branch"`
 		} `yaml:"repos"`
 	}
-	if err := yaml.Unmarshal(data, &f); err != nil {
+	if err := decodeConfig(data, &f); err != nil {
 		return nil, fmt.Errorf("parse REPOS_FILE: %w", err)
 	}
 	if len(f.Repos) == 0 {
 		return nil, fmt.Errorf("REPOS_FILE %q lists no repos", path)
 	}
 	var refs []Ref
+	seen := make(map[string]bool)
 	for _, r := range f.Repos {
 		branch := r.Branch
 		if branch == "" {
@@ -294,48 +357,110 @@ func loadReposFile(path string) ([]Ref, error) {
 		if err != nil {
 			return nil, err
 		}
+		key := strings.ToLower(ref.Repo()) + "@" + ref.Branch
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate REPOS_FILE target %s", ref)
+		}
+		seen[key] = true
 		refs = append(refs, ref)
 	}
 	return refs, nil
 }
 
+// decodeConfig rejects typos and extra documents. Silently ignoring a gate
+// or running checks against the wrong branch could produce a false green.
+func decodeConfig(data []byte, dst any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(new(yaml.Node)); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("expected one YAML document")
+	}
+	return nil
+}
+
+// Repository-controlled files must not link to host files. Operator-managed
+// configs and secrets can be symlinks, as with mounted Kubernetes secrets.
+func readConfigFile(filename string, fromRepo bool) ([]byte, error) {
+	const limit = 1 << 20
+	flags := os.O_RDONLY | syscall.O_NONBLOCK
+	if fromRepo {
+		flags |= syscall.O_NOFOLLOW
+	}
+	f, err := os.OpenFile(filename, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, fmt.Errorf("%s must be a regular file of at most 1 MiB", filepath.Base(filename))
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > limit {
+		return nil, fmt.Errorf("%s exceeds 1 MiB", filepath.Base(filename))
+	}
+	return data, nil
+}
+
+func loadRepoConfig(filename string) (*RepoConfig, error) {
+	data, err := readConfigFile(filename, true)
+	if err != nil {
+		return nil, err
+	}
+	return parseRepoConfig(data)
+}
+
 // parseRepoConfig parses a .poll-ci.yml byte slice and validates it.
 func parseRepoConfig(data []byte) (*RepoConfig, error) {
 	var rc RepoConfig
-	if err := yaml.Unmarshal(data, &rc); err != nil {
+	if err := decodeConfig(data, &rc); err != nil {
 		return nil, fmt.Errorf("invalid .poll-ci.yml: %w", err)
 	}
 	if len(rc.Checks) == 0 {
 		return nil, fmt.Errorf(".poll-ci.yml defines no checks")
 	}
-	seen := map[string]bool{}
+	if rc.Image != "" && !safeArg(rc.Image) {
+		return nil, fmt.Errorf("invalid image reference")
+	}
+	// GitHub treats commit status context names as case-insensitive.
+	// ci/promote is a post-check transition in the activity monitor.
+	seen := map[string]bool{"trivy": rc.Scan != nil, "promote": true}
 	for i, ck := range rc.Checks {
-		if ck.Name == "" {
-			return nil, fmt.Errorf("check #%d has no name", i+1)
+		if ck.Name == "" || strings.TrimSpace(ck.Name) != ck.Name || strings.IndexFunc(ck.Name, unicode.IsControl) >= 0 {
+			return nil, fmt.Errorf("check #%d needs a name without control characters or surrounding whitespace", i+1)
 		}
-		if ck.Run == "" {
-			return nil, fmt.Errorf("check %q has no run command", ck.Name)
+		if strings.TrimSpace(ck.Run) == "" || strings.IndexByte(ck.Run, 0) >= 0 {
+			return nil, fmt.Errorf("check %q has no valid run command", ck.Name)
 		}
-		if seen[ck.Name] {
-			return nil, fmt.Errorf("duplicate check name %q", ck.Name)
+		if ck.Timeout < 0 || int64(ck.Timeout) > maxSeconds {
+			return nil, fmt.Errorf("check %q has invalid timeout in seconds", ck.Name)
 		}
-		seen[ck.Name] = true
-		// cpus/memory become docker argv; validate the same conservative charset
-		// as the CHECK_* limits, and that a cpus hint is a positive number.
-		if ck.CPUs != "" {
-			if !safeArg(ck.CPUs) {
-				return nil, fmt.Errorf("check %q cpus contains unsupported characters: %q", ck.Name, ck.CPUs)
-			}
-			if n, err := strconv.ParseFloat(ck.CPUs, 64); err != nil || n <= 0 {
-				return nil, fmt.Errorf("check %q cpus must be a positive number: %q", ck.Name, ck.CPUs)
-			}
+		key := strings.ToLower(ck.Name)
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate check name or built-in status %q", ck.Name)
 		}
-		if ck.Memory != "" && !safeArg(ck.Memory) {
-			return nil, fmt.Errorf("check %q memory contains unsupported characters: %q", ck.Name, ck.Memory)
+		seen[key] = true
+		if ck.CPUs != "" && !validCPUs(ck.CPUs) {
+			return nil, fmt.Errorf("check %q cpus must be a positive number", ck.Name)
+		}
+		if ck.Memory != "" && !validMemory(ck.Memory) {
+			return nil, fmt.Errorf("check %q memory must be a positive Docker memory limit, e.g. 2g", ck.Name)
 		}
 	}
-	if rc.Promote != nil && strings.TrimSpace(rc.Promote.Branch) == "" {
-		return nil, fmt.Errorf("promote: branch must be set (the target branch to fast-forward on green)")
+	if rc.Promote != nil && !validBranch(rc.Promote.Branch) {
+		return nil, fmt.Errorf("promote.branch must name a valid target branch")
 	}
 	if rc.Scan != nil {
 		s := rc.Scan
@@ -360,14 +485,16 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 		for _, f := range []struct{ name, val string }{
 			{"scan.image", s.Image}, {"scan.scanners", s.Scanners},
 			{"scan.severity", s.Severity}, {"scan.path", s.Path},
-			{"scan.cache-volume", s.CacheVolume},
 		} {
 			if !safeArg(f.val) {
 				return nil, fmt.Errorf("%s contains unsupported characters: %q", f.name, f.val)
 			}
 		}
-		if s.Timeout < 0 {
-			return nil, fmt.Errorf("scan.timeout must be >= 0")
+		if !volumeName.MatchString(s.CacheVolume) {
+			return nil, fmt.Errorf("scan.cache-volume must be a Docker volume name")
+		}
+		if s.Timeout < 0 || int64(s.Timeout) > maxSeconds {
+			return nil, fmt.Errorf("scan.timeout must be a non-negative duration in seconds")
 		}
 		// safeArg's charset admits ".", so ".." would pass it — reject any
 		// dot-dot element explicitly to keep the scan target inside the repo.
@@ -383,13 +510,14 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 		if len(rc.Cache.Paths) == 0 {
 			return nil, fmt.Errorf("cache.paths must list at least one path")
 		}
-		if rc.Cache.Prime == "" {
+		if rc.Cache.Prime == "" || strings.IndexByte(rc.Cache.Prime, 0) >= 0 {
 			return nil, fmt.Errorf("cache.prime must be set (the command that populates the cache)")
 		}
-		for _, p := range rc.Cache.Paths {
+		for i, p := range rc.Cache.Paths {
 			if !safeCachePath(p) {
-				return nil, fmt.Errorf("cache.paths entries must be absolute container paths without %q: %q", "..", p)
+				return nil, fmt.Errorf("cache.paths needs an absolute cache directory outside /repo, /proc, /sys and /dev without '..': %q", p)
 			}
+			rc.Cache.Paths[i] = path.Clean(p)
 		}
 	}
 	return &rc, nil
@@ -399,7 +527,12 @@ func parseRepoConfig(data []byte) (*RepoConfig, error) {
 // absolute container path with no ".." element, over the same conservative
 // charset as safeArg (so a typo can't smuggle a docker -v option or surprise).
 func safeCachePath(p string) bool {
-	if !strings.HasPrefix(p, "/") || p == "/" {
+	if !path.IsAbs(p) {
+		return false
+	}
+	// A copied cache must never overwrite the sources under test.
+	switch strings.SplitN(path.Clean(p), "/", 3)[1] {
+	case "", "repo", "dev", "proc", "sys":
 		return false
 	}
 	for _, c := range p {
@@ -441,14 +574,62 @@ func safeArg(s string) bool {
 	return true
 }
 
+var (
+	volumeName = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")
+	repoPart   = regexp.MustCompile("^[a-zA-Z0-9_.-]+$")
+	objectID   = regexp.MustCompile("^[a-fA-F0-9]{40}([a-fA-F0-9]{24})?$")
+	memorySize = regexp.MustCompile("(?i)^([0-9]*[.]?[0-9]+)(b|[kmgtp](i?b)?)?$")
+)
+
+func validSHA(s string) bool        { return objectID.MatchString(s) }
+func positiveFinite(n float64) bool { return n > 0 && !math.IsInf(n, 0) }
+
+func validCPUs(s string) bool {
+	n, err := strconv.ParseFloat(s, 64)
+	return err == nil && positiveFinite(n) && safeArg(s)
+}
+
+func validMemory(s string) bool {
+	m := memorySize.FindStringSubmatch(s)
+	if m == nil {
+		return false
+	}
+	n, err := strconv.ParseFloat(m[1], 64)
+	return err == nil && positiveFinite(n)
+}
+
+// Follow git-check-ref-format --branch while accepting nested and non-ASCII
+// names. In particular, ls-remote treats some invalid names as glob patterns.
+func validBranch(s string) bool {
+	if s == "" || s == "HEAD" || s == "@" || strings.HasPrefix(s, "-") || strings.HasSuffix(s, ".") ||
+		strings.Contains(s, "..") || strings.Contains(s, "@{") || strings.ContainsAny(s, " ~^:?*[\\") ||
+		strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return false
+	}
+	for _, part := range strings.Split(s, "/") {
+		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
 // parseRef turns "owner/name" + branch into a Ref.
 func parseRef(repo, branch string) (Ref, error) {
 	parts := strings.Split(strings.TrimSpace(repo), "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	if len(parts) != 2 {
 		return Ref{}, fmt.Errorf("repo %q must be in the form owner/name", repo)
+	}
+	for _, part := range parts {
+		if !repoPart.MatchString(part) || part == "." || part == ".." {
+			return Ref{}, fmt.Errorf("invalid repo %q, expected owner/name", repo)
+		}
 	}
 	if branch == "" {
 		branch = "main"
+	}
+	if !validBranch(branch) {
+		return Ref{}, fmt.Errorf("invalid branch %q", branch)
 	}
 	return Ref{Owner: parts[0], Name: parts[1], Branch: branch}, nil
 }
@@ -460,6 +641,8 @@ func envOr(key, def string) string {
 	return def
 }
 
+const maxSeconds = math.MaxInt64 / int64(time.Second)
+
 // secondsOr reads a positive-seconds env var, warning (and falling back to
 // def) on anything unparseable rather than silently ignoring it.
 func secondsOr(key string, def int) time.Duration {
@@ -468,11 +651,20 @@ func secondsOr(key string, def int) time.Duration {
 		return time.Duration(def) * time.Second
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
+	if err != nil || n <= 0 || int64(n) > maxSeconds {
 		log.Printf("config: ignoring invalid %s=%q (want positive seconds); using %ds", key, v, def)
 		return time.Duration(def) * time.Second
 	}
 	return time.Duration(n) * time.Second
+}
+
+func hoursOr(key string, def int) time.Duration {
+	n := intEnv(key, def)
+	if int64(n) > math.MaxInt64/int64(time.Hour) {
+		log.Printf("config: %s exceeds maximum duration; using %dh", key, def)
+		n = def
+	}
+	return time.Duration(n) * time.Hour
 }
 
 // intEnv reads a non-negative integer env var, warning (and falling back to
@@ -498,7 +690,7 @@ func floatEnv(key string, def float64) float64 {
 		return def
 	}
 	n, err := strconv.ParseFloat(v, 64)
-	if err != nil || n <= 0 {
+	if err != nil || !positiveFinite(n) {
 		log.Printf("config: ignoring invalid %s=%q (want a positive number); using %g", key, v, def)
 		return def
 	}

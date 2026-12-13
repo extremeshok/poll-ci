@@ -5,3 +5,9 @@
 # local state / scratch
 state.json
 *.tmp
+/repos.yml
+/.env
+*.env
+state.json.lock
+state.json.status
+/poll-ci-report.html

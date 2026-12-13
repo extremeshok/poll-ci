@@ -63,17 +63,24 @@ func TestScanResult(t *testing.T) {
 	if !ok || desc != "no findings in 5s" {
 		t.Fatalf("clean: ok=%v desc=%q", ok, desc)
 	}
-	// Findings: exit 1 → failed, severity-aware message, and crucially NOT a
+	// Findings: dedicated exit code → failed, severity-aware message, and crucially NOT a
 	// scraped trivy log line (the bug this guards against).
-	ok, desc = scanResult(1, "HIGH,CRITICAL", 8*time.Second)
+	ok, desc = scanResult(scanFindingsExit, "HIGH,CRITICAL", 8*time.Second)
 	if ok {
-		t.Fatal("exit 1 should fail the scan")
+		t.Fatal("findings should fail the scan")
 	}
 	if !strings.Contains(desc, "HIGH,CRITICAL") {
 		t.Errorf("description should name the severity: %q", desc)
 	}
 	if strings.Contains(desc, "INFO") || strings.Contains(desc, "config files") {
 		t.Errorf("description leaked a trivy log line: %q", desc)
+	}
+}
+
+func TestScanExecutionError(t *testing.T) {
+	ok, desc := scanResult(1, "HIGH", time.Second)
+	if ok || strings.Contains(desc, "found issues") || !strings.Contains(desc, "1") {
+		t.Fatalf("scan execution error misreported as findings: %q", desc)
 	}
 }
 
@@ -356,7 +363,7 @@ func TestStoreConcurrent(t *testing.T) {
 			ref := Ref{Owner: "o", Name: fmt.Sprintf("n%d", i), Branch: "main"}
 			for j := 0; j < 10; j++ {
 				sha := fmt.Sprintf("sha%d", j)
-				if err := s.MarkBranch(ref, sha, sha); err != nil {
+				if err := s.MarkBranch(ref, sha); err != nil {
 					t.Error(err)
 					return
 				}
@@ -456,16 +463,21 @@ func TestCPUCost(t *testing.T) {
 	}
 }
 
-func TestInstanceID(t *testing.T) {
-	a, b := instanceID("/var/lib/poll-ci/state.json"), instanceID("/tmp/other/state.json")
-	if len(a) != 8 || len(b) != 8 {
-		t.Errorf("instanceID should be 8 hex chars, got %q, %q", a, b)
+func TestScanVolumeIsolation(t *testing.T) {
+	a := NewRunner(&RunnerConfig{}, nil, nil)
+	b := NewRunner(&RunnerConfig{}, nil, nil)
+	ref := Ref{"owner", "repo", "main"}
+	const key = "poll-ci-state"
+	got := a.scanVolume(ref, key, true)
+	if got == key || !strings.HasPrefix(got, "poll-ci-trivy-") || a.scanVolume(ref, key, true) != got {
+		t.Fatalf("unexpected volume name %q", got)
 	}
-	if a == b {
-		t.Error("distinct state files must yield distinct instance ids")
+	if a.scanVolume(ref, key, false) != "" || b.scanVolume(ref, key, true) == got || a.scanVolume(ref, "other", true) == got {
+		t.Fatal("cache volumes shared across read-only runs, instances or keys")
 	}
-	if a != instanceID("/var/lib/poll-ci/state.json") {
-		t.Error("instanceID must be stable across restarts")
+	ref.Branch = "other"
+	if a.scanVolume(ref, key, true) == got {
+		t.Fatal("branches share a writable volume")
 	}
 }
 
@@ -764,11 +776,11 @@ func TestStoreLastTested(t *testing.T) {
 	if got := s.LastTested(ref); got != "" {
 		t.Fatalf("fresh store LastTested = %q", got)
 	}
-	if err := s.MarkBranch(ref, "tipsha", "testedsha"); err != nil {
+	if err := s.MarkBranch(ref, "testedsha"); err != nil {
 		t.Fatal(err)
 	}
-	if !s.Has(ref, "tipsha") || !s.Has(ref, "testedsha") {
-		t.Error("MarkBranch must mark both tip and tested SHA")
+	if !s.Has(ref, "testedsha") {
+		t.Error("MarkBranch must mark the tested SHA")
 	}
 	s2, err := LoadStore(path)
 	if err != nil {

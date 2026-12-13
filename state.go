@@ -1,15 +1,13 @@
 package main
 
-// state.go — the entire persistence layer: a JSON file recording which
-// "owner/name@sha" commits have already been processed (so each commit runs
-// exactly once and survives container/host restarts), each branch's last
-// tested SHA, and any run that was in flight when the process died. No
-// database.
+// state.go — processed commits, interrupted runs and undelivered GitHub
+// statuses, persisted together as one atomic JSON file.
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -44,18 +42,35 @@ func (m *seenMap) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Store remembers processed commits. It is safe for concurrent use and writes
-// through to disk on every change (the data is tiny).
+// delivery records a terminal result which GitHub has yet to acknowledge.
+// Keep only the scrubbed, 140-character GitHub summary.
+type delivery struct {
+	Repo        string `json:"repo"`
+	SHA         string `json:"sha"`
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
+	RetryAt     int64  `json:"retry_at"`
+}
+
+func (d delivery) key() string { return d.Repo + "@" + d.SHA + ":" + strings.ToLower(d.Context) }
+
+// Store is safe for concurrent use and writes through to disk on every change.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	Seen seenMap `json:"seen"`
-	// Last maps "owner/name@branch" to the branch's most recently tested SHA —
-	// the baseline for skipped-commit marking, and shielded from pruning.
+	mu     sync.Mutex
+	path   string
+	Schema int     `json:"schema"`
+	Seen   seenMap `json:"seen"`
+	// A PR run can suppress another PR run, but must never suppress the first
+	// watched-branch run, which alone can prime the cache and promote.
+	PRSeen seenMap `json:"pr_seen,omitempty"`
+	// Last maps "owner/name@branch" to the branch's most recently tested SHA.
 	Last map[string]string `json:"last,omitempty"`
-	// InFlight maps a run key ("owner/name@branch" or "owner/name#<pr>") to the
-	// SHA being tested, so a run cut short by a crash/restart can be reconciled.
-	InFlight map[string]string `json:"in_flight,omitempty"`
+	// Each interrupted run keeps a separate marker and the exact contexts it
+	// owned. Old markers have no context list and no :sha suffix.
+	InFlight map[string]string   `json:"in_flight,omitempty"`
+	Contexts map[string][]string `json:"contexts,omitempty"`
+	Outbox   map[string]delivery `json:"outbox,omitempty"`
 }
 
 // LoadStore reads an existing state file or starts empty.
@@ -73,11 +88,39 @@ func LoadStore(path string) (*Store, error) {
 	if s.Seen == nil {
 		s.Seen = seenMap{}
 	}
+	if s.PRSeen == nil {
+		s.PRSeen = seenMap{}
+	}
 	if s.Last == nil {
 		s.Last = map[string]string{}
 	}
 	if s.InFlight == nil {
 		s.InFlight = map[string]string{}
+	}
+	if s.Contexts == nil {
+		s.Contexts = map[string][]string{}
+	}
+	if s.Outbox == nil {
+		s.Outbox = map[string]delivery{}
+	}
+	switch s.Schema {
+	case 0:
+		// Legacy seen mixed PR results and sampled-but-untested tips with
+		// completed branch runs. Trust the recorded last result per branch.
+		// Other entries still suppress duplicate PRs, but qualify for one
+		// branch run if they are pushed to a watched tip again.
+		verified := s.lastKeys()
+		for k, when := range s.Seen {
+			if !verified[k] {
+				s.PRSeen[k] = when
+				delete(s.Seen, k)
+			}
+		}
+		s.Schema = 1
+	case 1:
+		// Current state schema.
+	default:
+		return nil, fmt.Errorf("unsupported poll-ci state schema %d", s.Schema)
 	}
 	return s, nil
 }
@@ -89,37 +132,57 @@ func key(ref Ref, sha string) string { return ref.Repo() + "@" + sha }
 func (s *Store) Has(ref Ref, sha string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	k := key(ref, sha)
+	return s.Seen[k] != 0 || s.PRSeen[k] != 0
+}
+
+func (s *Store) HasBranch(ref Ref, sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.Seen[key(ref, sha)] != 0
 }
 
-// Mark records commits as processed and persists immediately.
-func (s *Store) Mark(ref Ref, shas ...string) error {
+// Mark records a PR commit. Watched branches still have to test it as a branch.
+func (s *Store) Mark(ref Ref, sha string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().Unix()
-	for _, sha := range shas {
-		if sha != "" {
-			s.Seen[key(ref, sha)] = now
-		}
+	k := key(ref, sha)
+	prev := s.PRSeen[k]
+	s.PRSeen[k] = time.Now().Unix()
+	if err := s.save(); err != nil {
+		restore(s.PRSeen, k, prev)
+		return err
 	}
-	return s.save()
+	return nil
 }
 
-// MarkBranch records a finished branch run: the sampled tip and the tested SHA
-// become seen, and the tested SHA is remembered as the branch's last result.
-func (s *Store) MarkBranch(ref Ref, tip, sha string) error {
+// MarkBranch remembers only the commit actually checked out. A sampled
+// ls-remote tip can be different if the branch moves during clone.
+func (s *Store) MarkBranch(ref Ref, sha string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().Unix()
-	for _, x := range []string{tip, sha} {
-		if x != "" {
-			s.Seen[key(ref, x)] = now
-		}
+	k := key(ref, sha)
+	prev, pr, last := s.Seen[k], s.PRSeen[k], s.Last[ref.String()]
+	s.Seen[k] = time.Now().Unix()
+	delete(s.PRSeen, k)
+	s.Last[ref.String()] = sha
+	if err := s.save(); err != nil {
+		restore(s.Seen, k, prev)
+		restore(s.PRSeen, k, pr)
+		restore(s.Last, ref.String(), last)
+		return err
 	}
-	if sha != "" {
-		s.Last[ref.String()] = sha
+	return nil
+}
+
+// A failed disk write must not make a commit look processed in memory.
+func restore[T comparable](m map[string]T, k string, value T) {
+	var zero T
+	if value == zero {
+		delete(m, k)
+	} else {
+		m[k] = value
 	}
-	return s.save()
 }
 
 // LastTested returns the branch's most recently tested SHA ("" if none).
@@ -130,22 +193,35 @@ func (s *Store) LastTested(ref Ref) string {
 }
 
 // SetInFlight records that a run for key is starting on sha.
-func (s *Store) SetInFlight(k, sha string) error {
+func (s *Store) SetInFlight(k, sha string, contexts ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.InFlight[k] = sha
-	return s.save()
+	s.Contexts[k] = slices.Clone(contexts)
+	if err := s.save(); err != nil {
+		delete(s.InFlight, k)
+		delete(s.Contexts, k)
+		return err
+	}
+	return nil
 }
 
 // ClearInFlight removes a resolved run.
 func (s *Store) ClearInFlight(k string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.InFlight[k]; !ok {
+	sha, ok := s.InFlight[k]
+	if !ok {
 		return nil
 	}
+	contexts := s.Contexts[k]
 	delete(s.InFlight, k)
-	return s.save()
+	delete(s.Contexts, k)
+	if err := s.save(); err != nil {
+		s.InFlight[k], s.Contexts[k] = sha, contexts
+		return err
+	}
+	return nil
 }
 
 // InFlightSnapshot returns a copy of the in-flight runs.
@@ -159,31 +235,82 @@ func (s *Store) InFlightSnapshot() map[string]string {
 	return out
 }
 
-// save writes the state atomically (temp file + rename), pruning seen entries
-// past retention first. Callers hold s.mu.
-func (s *Store) save() error {
-	cutoff := time.Now().Add(-seenRetention).Unix()
+// ownsPending limits restart recovery to the interrupted run's own contexts.
+// Legacy state did not record names, so only its reserved namespace is known.
+func (s *Store) ownsPending(k, repo, sha, name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, queued := s.Outbox[(delivery{Repo: repo, SHA: sha, Context: name}).key()]; queued {
+		return false
+	}
+	if names := s.Contexts[k]; len(names) > 0 {
+		return slices.Contains(names, name)
+	}
+	return name == "ci" || strings.HasPrefix(name, "ci/")
+}
+
+// updateDelivery replaces the last failed result for a context. A newer run
+// takes precedence, including when its first pending POST also failed.
+func (s *Store) updateDelivery(d delivery, failed bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := d.key()
+	if failed && d.State != StatePending {
+		s.Outbox[k] = d
+	} else if _, ok := s.Outbox[k]; ok {
+		delete(s.Outbox, k)
+	} else {
+		return nil
+	}
+	// Keep a failed write queued in memory so subsequent saves can persist it.
+	return s.save()
+}
+
+func (s *Store) dueDeliveries(now int64) []delivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var due []delivery
+	for _, d := range s.Outbox {
+		if d.RetryAt <= now {
+			due = append(due, d)
+		}
+	}
+	return due
+}
+
+func (s *Store) lastKeys() map[string]bool {
 	keep := map[string]bool{}
 	for r, sha := range s.Last {
-		// r is "owner/name@branch"; owner/name cannot contain "@", so the first
-		// "@" splits off the repo even when the branch name contains one.
 		if i := strings.Index(r, "@"); i > 0 {
 			keep[r[:i]+"@"+sha] = true
 		}
 	}
+	return keep
+}
+
+// save writes the state atomically, pruning seen entries past retention first.
+// Callers hold s.mu.
+func (s *Store) save() error {
+	cutoff := time.Now().Add(-seenRetention).Unix()
+	keep := s.lastKeys()
 	for k, t := range s.Seen {
 		if t < cutoff && !keep[k] {
 			delete(s.Seen, k)
 		}
 	}
+	for k, t := range s.PRSeen {
+		if t < cutoff {
+			delete(s.PRSeen, k)
+		}
+	}
+	return writeJSONFile(s.path, s)
+}
 
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return err
+func (s *Store) pendingCount() int {
+	if s == nil {
+		return 0
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, filepath.Clean(s.path))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.Outbox)
 }

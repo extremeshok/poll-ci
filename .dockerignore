@@ -1,10 +1,7 @@
-.git
-.gitignore
-*.md
-docs
-examples
-docker-compose.yml
-repos.example.yml
-LICENSE
-dist
-poll-ci
+# Build only the engine. Keep local config, reports, credentials and state out.
+**
+!go.mod
+!go.sum
+!*.go
+*_test.go
+!dashboard.html

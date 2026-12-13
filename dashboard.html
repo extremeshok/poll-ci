@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Run overview · poll-ci</title>
+<style>
+:root{
+  --ink:#182239;--muted:#57667d;--line:#dfe4ea;--bg:#f3f6f9;--paper:#fff;
+  --accent:#5143c4;--tint:#f1efff;--green:#087451;--red:#b93548;--blue:#2757bb;
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  color:var(--ink);background:var(--bg);font-variant-numeric:tabular-nums
+}
+*{box-sizing:border-box}
+body,h1,h2,h3,p,dl,dd{margin:0}
+main,header>div{width:min(1220px,93%);margin:auto}
+header{background:#142035;color:#f6f9ff}
+header>div,.flex,.between,.filters,.meta,.metrics,.title,.brand,.legend{display:flex;align-items:center;gap:12px}
+header>div,.between,.title{justify-content:space-between}
+header>div{min-height:70px;padding:10px 0}
+.brand{font-size:21px;letter-spacing:-.5px;font-weight:750;white-space:nowrap}
+.brand svg{width:34px;height:34px}
+code,time,.small,.label{font-size:12px}
+code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace}
+.version,header time{color:#c2ccdf;letter-spacing:0;font-weight:450}
+.meta{font-size:13px;flex-wrap:wrap;justify-content:flex-end}
+.meta span{border:1px solid #495570;border-radius:6px;padding:3px 8px}
+main{padding:32px 0}
+.title{margin-bottom:22px;flex-wrap:wrap}
+h1{font-size:clamp(27px,4vw,36px);letter-spacing:-1.3px;line-height:1.2;margin-bottom:6px}
+h2{font-size:19px;letter-spacing:-.5px}
+h3{font-size:15px}
+.sub,.small,.label,time,dt,.legend{color:var(--muted)}
+.sub{font-size:14px}
+.label,dt{font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase}
+.phase{border-radius:24px;font-weight:650;padding:7px 14px;font-size:13px;background:var(--paper);border:1px solid var(--line);display:flex;align-items:center;gap:9px}
+.phase:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;box-shadow:0 0 0 4px color-mix(in srgb,currentColor 12%,transparent)}
+.panel{border:1px solid var(--line);border-radius:14px;background:var(--paper);box-shadow:0 2px 4px #14233d04;min-width:0}
+.metrics{padding:24px 0;gap:0;align-items:stretch}
+.metrics>div{flex:1;padding:0 26px;border-right:1px solid var(--line)}
+.metrics>div:last-child{border:none;flex:2}
+dd{font-size:30px;letter-spacing:-.9px;font-weight:650;line-height:1.25;margin-top:4px}
+.good,.success{color:var(--green)}
+.bad,.failure,.error,.stale,.stopped{color:var(--red)}
+.pending,.running{color:var(--blue)}
+.queued,.interrupted{color:var(--muted)}
+button,input,select{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:8px;padding:9px 12px;min-width:0}
+button,select,summary{cursor:pointer}
+button:hover,summary:hover{color:var(--accent)}
+:focus-visible{outline:3px solid #8575ff;outline-offset:2px}
+#strip{display:flex;gap:4px;margin-top:12px;align-items:center;min-height:30px}
+#strip button{border:0;background:currentColor;flex:1;max-width:20px;min-width:0;height:28px;padding:0;border-radius:4px}
+#strip button:hover{transform:translateY(-2px)}
+#strip [aria-pressed=true]{outline:2px solid var(--ink);outline-offset:2px}
+.legend{gap:14px;flex-wrap:wrap;font-size:12px;letter-spacing:normal;font-weight:500}
+.legend span:before{content:"";display:inline-block;width:7px;height:7px;border-radius:2px;margin-right:5px;background:currentColor}
+details{margin-top:16px}
+summary{padding:14px 20px;font-weight:600;font-size:14px;overflow-wrap:anywhere}
+.watch{padding:12px 20px;display:grid;gap:10px;grid-template-columns:2fr 1fr 1.5fr 1fr;align-items:center;border-top:1px solid var(--line);font-size:13px;overflow-wrap:anywhere}
+.filters{margin:28px 0 12px;flex-wrap:wrap;font-size:13px}
+.filters h2{margin-right:auto}#count{font-weight:500;letter-spacing:normal;margin-left:4px}
+.filters input{min-width:220px}
+.warning{margin-bottom:16px;color:#873b0d;background:#fff4de;border:1px solid #edcc98;border-radius:10px;padding:12px 16px;font-size:14px}
+.grid:has(#detail[hidden]){grid-template-columns:1fr}
+.grid{display:grid;grid-template-columns:minmax(310px, .92fr) minmax(0,1.28fr);gap:16px;align-items:start}
+#list{overflow:auto;max-height:650px;padding:6px;scrollbar-width:thin}
+.run{border:1px solid transparent;display:grid;grid-template-columns:1fr auto;gap:5px 10px;align-items:center;width:100%;padding:15px;text-align:left}
+.run+.run{margin-top:3px}
+.run:hover,.run[aria-pressed=true]{background:var(--tint)}
+.run[aria-pressed=true]{border-color:var(--accent)}
+.run strong{font-size:14px;letter-spacing:-.2px}
+.run strong,.run code,.check,.ref{overflow-wrap:anywhere;min-width:0}
+.run time{text-align:right}
+.run .sub{font-size:12px}
+.badge{font-size:12px;font-weight:650;background:color-mix(in srgb,currentColor 9%,transparent);width:fit-content;padding:3px 9px;border-radius:8px;white-space:nowrap;justify-self:end}
+.detail-head,#checks{padding:22px 24px}
+.detail-head{border-bottom:1px solid var(--line)}
+.ref{font-size:21px;line-height:1.3;margin:8px 0 5px;letter-spacing:-.6px}
+.detail-head .flex{margin-top:12px;flex-wrap:wrap;gap:6px 12px}
+.scale{margin:18px 0 4px 44%;display:flex;justify-content:space-between;font-size:11px;color:var(--muted)}
+.check{display:grid;grid-template-columns:42% 1fr;gap:2%;align-items:center;padding:11px 0;border-top:1px solid var(--line)}
+.check strong{display:block;font-size:13px}
+.check .small{font-weight:550;color:inherit}
+.track{background:var(--bg);height:12px;border-radius:3px;overflow:hidden}
+.bar{height:100%;border-radius:3px;background:currentColor}
+.bar.running{background:repeating-linear-gradient(120deg,var(--blue) 0 6px,#7498ed 6px 10px)}
+.empty{padding:38px 22px;text-align:center;font-size:14px;color:var(--muted)}
+footer{padding:24px 0;color:var(--muted);font-size:12px}
+[hidden]{display:none}
+@media(max-width:900px){
+  .metrics{flex-wrap:wrap;gap:18px 0}.metrics>div{padding:0 18px}.metrics>div:nth-child(3){border:0}
+  .metrics>div:last-child{flex:0 0 100%}.grid{grid-template-columns:1fr}#list{max-height:320px}
+}
+@media(max-width:600px){
+  header>div,.meta{gap:5px}.brand{gap:6px}.version,.meta span{display:none}
+  .meta{max-width:52%;text-align:right}.meta time{font-size:11px}.meta time:before{content:"Snapshot · "}main{padding:22px 0}
+  .metrics>div{padding:0 10px}dt{font-size:10px;letter-spacing:.5px}dd{font-size:23px}
+  .filters{gap:8px}.filters h2{width:100%}.filters input{flex:1;min-width:120px}
+  .watch{grid-template-columns:1fr auto}.run{padding:12px 9px}.run strong{font-size:13px}
+  .detail-head,#checks{padding:16px}.legend{gap:9px}.phase{padding:5px 11px}#strip{gap:3px}
+}
+@media(prefers-reduced-motion:no-preference){
+  button{transition:background-color .15s,border-color .15s,transform .15s}
+}
+@media print{main,header>div{width:100%}#list{max-height:none}input,select{display:none}.grid{display:block}.panel{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><div>
+  <div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#bcf4dc"/><path d="M6 19h6l4-10 5 18 4-8h5" stroke="#142035" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/></svg>poll-ci <code class="version" id="version"></code></div>
+  <div class="meta"><span>Offline snapshot</span><time id="timestamp"></time></div>
+</div></header>
+<main>
+  <noscript>This offline report needs JavaScript. Use poll-ci --status for the text view.</noscript>
+  <div class="title">
+    <div><h1>Run overview</h1><p class="sub" id="config"></p></div>
+    <div class="phase" id="phase"></div>
+  </div>
+  <p class="warning" id="warning" hidden></p>
+  <dl class="metrics panel">
+    <div><dt>Recent runs</dt><dd id="total"></dd></div>
+    <div><dt>Pass rate</dt><dd id="rate"></dd></div>
+    <div><dt>Failed</dt><dd id="failed"></dd></div>
+    <div>
+      <dt>Run history · oldest first</dt>
+      <dd id="strip" aria-label="Select a run from history"></dd>
+      <dd class="legend"><span class="success">Passed</span><span class="failure">Failed</span><span class="pending">Running</span><span class="interrupted">Interrupted</span></dd>
+    </div>
+  </dl>
+  <details class="panel" id="watch"><summary id="watchTitle"></summary></details>
+  <div class="filters">
+    <h2>Recent runs <span class="small" id="count" aria-live="polite"></span></h2>
+    <input type="search" id="search" placeholder="Repo, SHA or check" aria-label="Search runs">
+    <select id="filter" aria-label="Filter by result"><option value="">All results</option><option value="success">Passed</option><option value="failure">Failed</option><option value="pending">Running</option><option value="interrupted">Interrupted</option></select>
+  </div>
+  <div class="grid">
+    <div class="panel" id="list" role="group" aria-label="Recent runs"></div>
+    <section class="panel" id="detail" aria-label="Selected run" aria-live="polite"></section>
+  </div>
+  <footer>Times shown in UTC. Pass rate excludes running and interrupted runs. Export a new snapshot to see later results.</footer>
+</main>
+<script>
+"use strict";
+const data = {{.}};
+const byId = id => document.getElementById(id);
+function add(parent,tag,cls,text) {
+  const node = document.createElement(tag);
+  node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+const time = ms => ms ? new Date(ms).toISOString().slice(0,19).replace("T"," ") : "No poll yet";
+const duration = ms => ms < 1000 ? Math.max(0,ms)+"ms" : ms < 60000 ? (ms/1000).toFixed(1)+"s" : Math.floor(ms/60000)+"m "+Math.floor(ms%60000/1000)+"s";
+const state = run => run.state==="error" ? "failure" : run.state;
+const label = {success:"Passed",failure:"Failed",error:"Error",pending:"Running",running:"Running",queued:"Queued",interrupted:"Interrupted"};
+const name = run => run.pr ? run.ref.split("@")[0]+" #"+run.pr : run.ref;
+const runs = data.runs;
+const failed = runs.filter(r => state(r)==="failure").length;
+const passed = runs.filter(r => r.state==="success").length;
+const problems = data.refs.filter(r => r.problem).length;
+byId("version").textContent = data.version;
+byId("timestamp").textContent = time(data.updated)+" UTC";
+byId("config").textContent = "Poll interval "+data.interval+"s · Up to "+data.workers+" parallel checks per commit";
+byId("phase").textContent = "Watcher "+data.phase;
+byId("phase").classList.add(["stopped","stale"].includes(data.phase) ? "bad" : "good");
+if (data.undelivered) {
+  byId("warning").hidden = false;
+  byId("warning").textContent = "GitHub status updates awaiting delivery: "+data.undelivered+". Results below reflect local checks.";
+}
+byId("total").textContent = runs.length;
+byId("rate").textContent = passed+failed ? Math.round(100*passed/(passed+failed))+"%" : "—";
+byId("failed").textContent = failed;
+if (failed) byId("failed").classList.add("bad");
+byId("watchTitle").textContent = "Watched branches ("+data.refs.length+")"+(problems ? " · "+problems+" with errors" : "");
+byId("watch").open = problems>0 || !runs.length;
+for (const ref of data.refs) {
+  const row = add(byId("watch"),"div","watch");
+  add(row,"strong","",ref.ref);
+  add(row,"code","",ref.sha.slice(0,8) || "—");
+  add(row,"time","",time(ref.polled));
+  add(row,"span",ref.problem ? "bad" : "sub",ref.problem ? ref.problem+" error" : ref.polled ? "Polled" : "Waiting");
+}
+const strip = byId("strip"), list = byId("list"), detail = byId("detail");
+const filter = byId("filter"), search = byId("search");
+const tiles = new Map(), rows = new Map();
+let selected;
+for (const run of [...runs].reverse()) {
+  const tile = add(strip,"button",run.state);
+  tile.title = name(run)+" · "+run.sha.slice(0,8)+" · "+label[run.state]+" · "+time(run.started);
+  tile.setAttribute("aria-label",tile.title);
+  tile.onclick = () => {
+    search.value = filter.value = "";
+    draw(run);
+    rows.get(run).scrollIntoView({block:"nearest"});
+  };
+  tiles.set(run,tile);
+}
+if (!runs.length) add(strip,"span","sub","No history yet");
+function select(run) {
+  selected = run;
+  for (const [r,btn] of [...tiles,...rows]) btn.setAttribute("aria-pressed",String(r===run));
+  detail.replaceChildren();
+  detail.hidden = !run;
+  if (!run) return;
+  const end = run.ended || data.updated, elapsed = Math.max(0,end-run.started);
+  const head = add(detail,"div","detail-head");
+  const title = add(head,"div","between");
+  add(title,"span","label","Selected run");
+  add(title,"span","badge "+run.state,label[run.state]);
+  add(head,"h2","ref",name(run));
+  const meta = add(head,"div","flex");
+  const sha = add(meta,"code","",run.sha.slice(0,8));
+  sha.title = run.sha;
+  add(meta,"time","",time(run.started));
+  add(meta,"strong","small",duration(elapsed));
+  const checks = add(detail,"div","","");
+  checks.id = "checks";
+  add(checks,"h3","","Check timeline ("+run.checks.length+")");
+  if (!run.checks.length) {
+    add(checks,"p","empty",run.state==="pending" ? "Preparing checks…" : "No checks recorded. Inspect the watcher logs for this commit.");
+    return;
+  }
+  const scale = add(checks,"div","scale");
+  add(scale,"span","","0s");
+  add(scale,"span","",duration(elapsed));
+  for (const c of run.checks) {
+    const row = add(checks,"div","check "+c.state);
+    const info = add(row,"div","");
+    add(info,"strong","",c.name);
+    const length = c.started ? Math.max(0,(c.ended || end)-c.started) : 0;
+    add(info,"span","small",label[c.state]+(c.started ? " · "+duration(length) : ""));
+    const track = add(row,"div","track");
+    if (c.started) {
+      const bar = add(track,"div","bar "+c.state);
+      bar.style.marginLeft = Math.max(0,Math.min(99,100*(c.started-run.started)/Math.max(1,elapsed)))+"%";
+      bar.style.width = Math.max(1,100*length/Math.max(1,elapsed))+"%";
+    }
+  }
+}
+function draw(preferred) {
+  list.replaceChildren();
+  rows.clear();
+  const needle = search.value.toLowerCase().trim();
+  for (const run of runs) {
+    if (filter.value && state(run)!==filter.value) continue;
+    if (![name(run),run.sha,...run.checks.map(c=>c.name)].some(v=>v.toLowerCase().includes(needle))) continue;
+    const row = add(list,"button","run");
+    add(row,"strong","",name(run));
+    add(row,"span","badge "+run.state,label[run.state]);
+    add(row,"code","sub",run.sha.slice(0,8)+" · "+duration((run.ended || data.updated)-run.started));
+    add(row,"time","",time(run.started).slice(5));
+    row.onclick = () => {
+      select(run);
+      if (matchMedia("(max-width:900px)").matches) detail.scrollIntoView({block:"nearest"});
+    };
+    rows.set(run,row);
+  }
+  byId("count").textContent = rows.size+" of "+runs.length;
+  if (!rows.size) add(list,"p","empty",runs.length ? "No matching runs. Try a different filter." : "No runs recorded yet. A new commit will appear in the next export after checks start.");
+  select(rows.has(preferred) ? preferred : rows.keys().next().value);
+}
+search.oninput = filter.onchange = () => draw(selected);
+draw();
+</script>
+</body>
+</html>
