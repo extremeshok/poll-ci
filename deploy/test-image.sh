@@ -41,8 +41,37 @@ node --version
 python3 --version
 pkg-config --exists cairo pango pixman-1
 echo '#include <node.h>' | g++ -std=c++20 -I/usr/local/include/node -fsyntax-only -x c++ -
-printf 'package main\nfunc main() {}\n' > main.go
-go run -race main.go
+# Under some user-mode CPU translators the sanitizer exits successfully
+# before main. Check both execution and detection with the same binary.
+cat > probe.go <<'GO'
+package main
+import ("os"; "sync")
+func main() {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var n int
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if len(os.Args) == 1 { mu.Lock(); defer mu.Unlock() }
+			n++
+		}()
+	}
+	wg.Wait()
+	if len(os.Args) == 1 && n == 2 { println("race-runtime-ok") }
+}
+GO
+go build -race -o probe probe.go
+result=$(./probe 2>&1)
+if [ "$result" != race-runtime-ok ]; then
+  echo "Go race runtime failed to start. Check CPU emulation. $result" >&2
+  exit 1
+fi
+code=0
+./probe deliberate-race > report 2>&1 || code=$?
+test "$code" = 66
+grep -q 'WARNING: DATA RACE' report
 CHECK
 
 # A failing setup must never start the command.

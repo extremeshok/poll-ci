@@ -62,7 +62,11 @@ trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$image"
 ## Verify the shared watcher and check image
 
 Run the image harness for both platforms on a worker with native support or
-emulation. Use `TEST_DOWNLOADS=1` to check the optional public tool example
+full-system emulation. On an ARM Mac, Docker's AMD64 translation can exit
+with status zero before a Go race-instrumented program reaches main. The
+harness requires a clean synchronized run and detection of a deliberate
+race. If translation fails, run the probe on Linux with an x86-64 kernel.
+Use `TEST_DOWNLOADS=1` to check the optional public tool example
 and rejection of a bad digest. The watcher test has no network or host socket.
 The check integration test uses a local HTTP fixture for commit statuses.
 
