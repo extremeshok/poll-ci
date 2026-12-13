@@ -12,6 +12,7 @@ services:
     # Or build the engine image locally instead of pulling:
     # build: .
     restart: always
+    stop_grace_period: 1m
     environment:
       GITHUB_TOKEN: ${GITHUB_TOKEN:?set GITHUB_TOKEN in your environment}
       REPOS_FILE: /config/repos.yml

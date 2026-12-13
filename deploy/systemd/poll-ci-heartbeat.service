@@ -7,10 +7,12 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 # Heartbeat config: HEARTBEAT_REPO=owner/name (required), HEARTBEAT_ALERT_URL,
-# optional HEARTBEAT_PING_URL + thresholds. The script also sources
+# optional HEARTBEAT_PING_URL + thresholds. The script reads literal values from
 # /etc/poll-ci/poll-ci.env (HEARTBEAT_ENV_FILE) for GITHUB_TOKEN / POLL_CI_NAME.
 EnvironmentFile=-/etc/poll-ci/heartbeat.env
 ExecStart=/usr/local/bin/poll-ci-heartbeat
 # State (the stall-clock file) lives in /var/lib/poll-ci.
 StateDirectory=poll-ci
+StateDirectoryMode=0700
+TimeoutStartSec=90s
 Nice=10

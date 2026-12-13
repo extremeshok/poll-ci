@@ -19,12 +19,11 @@ Environment=POLL_CI_NAME=poll-ci
 # `docker run` returns — a clean stop. The token is read by Docker from the env
 # file via --env-file; it is never loaded into systemd's own environment.
 #
-# Pre-steps remove any stale container from an unclean shutdown and refresh the
-# image. The pull is best-effort (leading '-'), so a locally-built image works.
-ExecStartPre=-/usr/bin/docker rm -f ${POLL_CI_NAME}
-ExecStartPre=-/usr/bin/docker pull ${POLL_CI_IMAGE}
-# REPOS_FILE is set here (not in the env file) so a token-only env file always
-# works; the env file can still override it. The repo list lives in repos.yml.
+# Remove only stopped containers. Docker pulls a missing image on first use.
+# Later pulls belong to the update timer or the operator, so local builds and
+# rollback tags survive restarts.
+ExecStartPre=/bin/sh -ec 'if /usr/bin/docker container inspect "$${POLL_CI_NAME}" >/dev/null 2>&1; then /usr/bin/docker rm "$${POLL_CI_NAME}"; fi'
+# REPOS_FILE points at the read-only repo list even with a token-only env file.
 ExecStart=/usr/bin/docker run --name ${POLL_CI_NAME} \
     -e REPOS_FILE=/config/repos.yml \
     --env-file /etc/poll-ci/poll-ci.env \

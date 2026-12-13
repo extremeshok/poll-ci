@@ -1,11 +1,11 @@
 [Unit]
-Description=poll-ci self-update — pull :latest and restart poll-ci if the image changed
+Description=poll-ci self-update — pull the configured image and restart poll-ci if it changed
 Documentation=https://github.com/extremeshok/poll-ci
-Requires=docker.service
 After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/poll-ci-autoupdate
+TimeoutStartSec=10min
 Nice=10
